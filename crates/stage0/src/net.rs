@@ -8,7 +8,7 @@ use uefi::boot;
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::network::ip4config2::Ip4Config2;
 use uefi::{Handle, Status};
-use uefi_raw::protocol::network::ip4_config2::Ip4Config2Policy;
+use uefi_raw::protocol::network::ip4_config2::{Ip4Config2InterfaceInfo, Ip4Config2Policy};
 
 /// How often to poll for the DHCP lease. Fine-grained so bring-up returns promptly
 /// (the crate's `ifup` polls at 1s granularity); small enough that the firmware's
@@ -105,7 +105,7 @@ pub fn bringup() -> Result<(), Status> {
 /// returns the instant the lease lands. No-op if the interface is already addressed.
 fn dhcp_up(ip4: &mut Ip4Config2) -> Result<(), Status> {
     let addr = |a: uefi_raw::Ipv4Address| a.0;
-    let info = ip4.get_interface_info().map_err(|e| e.status())?;
+    let info = interface_info(ip4)?;
     if addr(info.station_addr) != [0, 0, 0, 0] {
         let a = addr(info.station_addr);
         crate::slog!(
@@ -126,7 +126,7 @@ fn dhcp_up(ip4: &mut Ip4Config2) -> Result<(), Status> {
     let start = crate::timing::since_boot_ms();
     loop {
         boot::stall((DHCP_POLL_INTERVAL_MS * 1000) as usize);
-        let info = ip4.get_interface_info().map_err(|e| e.status())?;
+        let info = interface_info(ip4)?;
         let a = addr(info.station_addr);
         if a != [0, 0, 0, 0] {
             let took = crate::timing::since_boot_ms().wrapping_sub(start);
@@ -144,6 +144,27 @@ fn dhcp_up(ip4: &mut Ip4Config2) -> Result<(), Status> {
             return Err(Status::TIMEOUT);
         }
     }
+}
+
+/// The interface info, read atomically with respect to DHCP. `get_interface_info` sizes its buffer
+/// with one GetData call and fills it with a second. Returning from a firmware call restores the
+/// caller's TPL, which dispatches pending events, so DHCP completing between the two calls (its
+/// handler runs at TPL_CALLBACK and adds the lease's routes to the structure) made the second call
+/// return BUFFER_TOO_SMALL. Holding TPL_CALLBACK across both calls keeps that handler from running
+/// in between; it runs when the guard drops, before the next poll. The re-read on
+/// BUFFER_TOO_SMALL stays for firmware that changes the data from a higher TPL (the spec does not
+/// rule it out): a size change mid-read is a re-read, not a failure.
+fn interface_info(ip4: &mut Ip4Config2) -> Result<Ip4Config2InterfaceInfo, Status> {
+    // SAFETY: TPL_CALLBACK is the level the firmware's GetData raises to itself, so the calls
+    // are valid there; it is held only across these non-blocking calls, never across a stall.
+    let _tpl = unsafe { boot::raise_tpl(boot::Tpl::CALLBACK) };
+    for _ in 0..8 {
+        match ip4.get_interface_info() {
+            Err(e) if e.status() == Status::BUFFER_TOO_SMALL => continue,
+            r => return r.map_err(|e| e.status()),
+        }
+    }
+    Err(Status::BUFFER_TOO_SMALL)
 }
 
 /// Failure-path diagnostic (we are about to fail closed anyway): which layer of the UEFI network
