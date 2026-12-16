@@ -298,8 +298,27 @@ fi
 if [ -n "${SERVE_ROOT}" ]; then
     # HTTP/1.1 (Content-Length + keep-alive). The stdlib default is HTTP/1.0
     # Connection: close, which OVMF's HttpDxe never completes the response token for.
-    ( cd "${SERVE_ROOT}" && exec python3 -c "import http.server; http.server.SimpleHTTPRequestHandler.protocol_version='HTTP/1.1'; http.server.ThreadingHTTPServer(('${GUEST_GW}',8000), http.server.SimpleHTTPRequestHandler).serve_forever()" ) &
+    # server_bind is overridden: the stdlib's calls socket.getfqdn() (a reverse DNS lookup of
+    # the address, seconds when the resolver times out) between bind() and listen(), and a guest
+    # connecting in that window gets a RST.
+    ( cd "${SERVE_ROOT}" && exec python3 -c "
+import http.server, socketserver
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+http.server.SimpleHTTPRequestHandler.protocol_version = 'HTTP/1.1'
+Server(('${GUEST_GW}', 8000), http.server.SimpleHTTPRequestHandler).serve_forever()" ) &
     echo $! > "${TMP}/payload-http.pid"
+    # The guest connects a few seconds into its boot: start it only once the server accepts.
+    for _ in $(seq 1 100); do
+        kill -0 "$(cat "${TMP}/payload-http.pid")" 2>/dev/null \
+            || { echo "Error: the payload HTTP server exited" >&2; exit 1; }
+        (exec 3<>"/dev/tcp/${GUEST_GW}/8000") 2>/dev/null && break
+        sleep 0.1
+    done
+    (exec 3<>"/dev/tcp/${GUEST_GW}/8000") 2>/dev/null \
+        || { echo "Error: the payload HTTP server is not accepting on ${GUEST_GW}:8000 after 10s" >&2; exit 1; }
     echo "Serving ${SERVE_ROOT} (HTTP/1.1) at http://${GUEST_GW}:8000/ :"
     ls -l "${SERVE_ROOT}" | sed 's/^/  /'
 fi
