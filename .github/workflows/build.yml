@@ -90,6 +90,7 @@ jobs:
           {
             sha256sum stage0-x86_64.zip stage0-aarch64.zip
             (cd tools && sha256sum qemu-test.sh)
+            (cd platforms && sha256sum */*.replay.json)
             (cd contents && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
           } > subjects.sha256
           cat subjects.sha256
@@ -107,11 +108,13 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           # Ship the droppable test harness alongside the boot disks so downstreams
-          # can test their payloads under this stage0 release.
+          # can test their payloads under this stage0 release, and the cloud platform files
+          # (PCR0-2 per machine type) that head every replay chain.
           files: |
             stage0-x86_64.zip
             stage0-aarch64.zip
             tools/qemu-test.sh
+            platforms/*/*.replay.json
           draft: true
           prerelease: true
           generate_release_notes: true
