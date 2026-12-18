@@ -54,6 +54,11 @@ Options:
   --arch <x86_64|aarch64>  Guest architecture (default: $ARCH or x86_64).
   --ovmf-vars <path>       Secure Boot variables file. Default: efi-vars.ovmf next
                            to --boot-disk (build.sh emits both together).
+  --disk-size <size>       Grow --boot-disk in place to at least <size> (truncate
+                           syntax, e.g. 8G) before booting; never shrinks it. A
+                           stage2 payload fills the free space with its partitions
+                           (/data grows to the disk). Growing a disk that already
+                           holds /data changes its key: /data starts empty.
   --payload <path>         Serve this file as http://10.0.2.1:8000/payload.efi
                            (a sibling <payload>.sig is served too if present).
   --serve-dir <path>       Serve this whole directory at http://10.0.2.1:8000/
@@ -77,6 +82,7 @@ BOOT_KIND="stage0"
 BOOT_DISK=""
 USER_DATA=""
 OVMF_VARS_OVERRIDE=""
+DISK_SIZE=""
 PAYLOAD=""
 SERVE_DIR=""
 TRACE=0
@@ -91,6 +97,7 @@ while [ $# -gt 0 ]; do
         --boot-disk)  BOOT_DISK="$2"; shift 2 ;;
         --user-data)  USER_DATA="$2"; shift 2 ;;
         --ovmf-vars)  OVMF_VARS_OVERRIDE="$2"; shift 2 ;;
+        --disk-size)  DISK_SIZE="$2"; shift 2 ;;
         --payload)    PAYLOAD="$2"; shift 2 ;;
         --serve-dir)  SERVE_DIR="$2"; shift 2 ;;
         --trace)      TRACE=1; shift ;;
@@ -235,8 +242,13 @@ OVMF_VARS_ORIG="${OVMF_VARS_OVERRIDE:-$(dirname "${BOOT_DISK}")/efi-vars.ovmf}"
 OVMF_VARS="${TMP}/efi-vars.ovmf"
 cp "${OVMF_VARS_ORIG}" "${OVMF_VARS}"
 
+# GNU truncate's '>' prefix extends to at least the size and never shrinks.
+if [ -n "${DISK_SIZE}" ]; then
+    truncate -s ">${DISK_SIZE}" "${BOOT_DISK}" || { echo "Error: --disk-size '${DISK_SIZE}' failed." >&2; exit 1; }
+fi
+
 echo "=== Booting ${BOOT_KIND} with Secure Boot + TPM 2.0 (${ARCH}) ==="
-echo "Boot disk:  ${BOOT_DISK}"
+echo "Boot disk:  ${BOOT_DISK} ($(stat -c %s "${BOOT_DISK}") bytes)"
 echo "User-data:  ${USER_DATA}"
 
 # --- vTPM: provision, then start the QEMU-facing swtpm ----------------------

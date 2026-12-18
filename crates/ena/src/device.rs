@@ -6,7 +6,7 @@
 //! hardware interface, not GPL driver code. Keep it that way.
 //!
 //! Flow: reset -> read VERSION/CAPS -> build the admin SQ/CQ/AENQ -> negotiate
-//! features (DEVICE_ATTRIBUTES, MAX_QUEUES_EXT, AENQ_CONFIG, HOST_ATTRIBUTES, LLQ) ->
+//! features (DEVICE_ATTRIBUTES, AENQ_CONFIG, HOST_ATTRIBUTES, LLQ) ->
 //! create one TX and one RX IO queue pair -> hand off to snp.rs. The byte layouts are
 //! confirmed against a real c6i device: admin commands succeed and the datapath
 //! carries DHCP and HTTP traffic end to end.
@@ -21,16 +21,25 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{fence, Ordering};
+use core::ptr::NonNull;
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 
-use uefi::boot;
-use uefi::Status;
+use uefi::boot::{self, EventType, Tpl};
+use uefi::{Event, Status};
 
 use crate::pci::{PciAttrOp, PciIoProtocol, PciMapOp, PciWidth, PCI_ATTR_BUS_MASTER};
 
+/// Set at ExitBootServices: from then on `log!` is a no-op, so the teardown's shared paths
+/// (MMIO helpers, admin submit, reset) never touch a console the OS may already own.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
 /// `uefi::println!` with an `ena:` prefix; no alloc, writes straight to the console.
 macro_rules! log {
-    ($($a:tt)*) => { uefi::println!("ena: {}", format_args!($($a)*)) };
+    ($($a:tt)*) => {
+        if !QUIET.load(Ordering::Relaxed) {
+            uefi::println!("ena: {}", format_args!($($a)*))
+        }
+    };
 }
 
 /// AWS PCI vendor id. Every Nitro ENA function reports this; `supported()` gates on it.
@@ -80,26 +89,24 @@ const CAPS_RESET_TIMEOUT_MASK: u32 = 0x3e;
 
 // Admin opcodes (ena_admin_aq_opcode).
 const OP_CREATE_SQ: u8 = 1;
+const OP_DESTROY_SQ: u8 = 2;
 const OP_CREATE_CQ: u8 = 3;
+const OP_DESTROY_CQ: u8 = 4;
 const OP_GET_FEATURE: u8 = 8;
 const OP_SET_FEATURE: u8 = 9;
 // Feature ids (ena_admin_aq_feature_id).
 const FEAT_DEVICE_ATTRIBUTES: u8 = 1;
 const FEAT_LLQ: u8 = 4;
-const FEAT_MAX_QUEUES_EXT: u8 = 7;
 const FEAT_AENQ_CONFIG: u8 = 26;
 const FEAT_HOST_ATTRIBUTES: u8 = 28;
-/// GET_FEATURE feature_version for MAX_QUEUES_EXT (ENA_FEATURE_MAX_QUEUE_EXT_VER).
-const MAX_QUEUES_EXT_VER: u8 = 1;
 
-// IO ring geometry. The ring DEPTH is queried from the device at runtime (its reported
-// max CQ depth) rather than hardcoded -- iPXE's 32 is below the modern-Nitro minimum.
-// The number of buffers we actually post is DECOUPLED from the ring depth and small: a
-// poll-mode bootloader only needs a few outstanding packets, so a deep ring stays cheap.
+// IO ring geometry. The ring depth EQUALS the fill level: newer ENA hardware (seen on m8i,
+// Nitro v6) picks the portion of the RX ring a packet lands in from a hash of its header and
+// silently drops it if that portion holds no posted buffer, so a ring deeper than what is
+// posted loses packets (iPXE b2e8468, which settled on ring == fill == 32 across the fleet).
 const RX_FILL: usize = 64; // RX buffers posted into the ring
 const TX_FILL: u16 = 64; // TX bounce buffers / max TX in-flight
-const DEPTH_MIN: u16 = 128; // ring floor (DPDK ENA_MIN_RING_DESC) if the device read is bad
-const DEPTH_MAX: u16 = 1024; // sanity ceiling on the device-reported max depth
+const RING_DEPTH: u16 = 64; // SQ and CQ depth, == RX_FILL == TX_FILL
 const SQ_DESC_SIZE: usize = 16; // ena_eth_io_{tx,rx}_desc are 16 bytes
 const RX_CDESC_WORDS: u8 = 4; // ena_eth_io_rx_cdesc_base = 16 bytes
 const TX_CDESC_WORDS: u8 = 2; // ena_eth_io_tx_cdesc = 8 bytes
@@ -109,6 +116,23 @@ const SQ_DIR_RX: u8 = 2 << 5;
 // CREATE_SQ caps: placement_policy HOST (1) in [3:0]; is_physically_contiguous bit0.
 const SQ_PLACEMENT_HOST: u8 = 0x01;
 const SQ_PHYS_CONTIG: u8 = 0x01;
+// Low latency queues (LLQ): newer ENA hardware requires the TX queue in on-device memory
+// (iPXE c1badf7): placement policy DEV (3), the queue entries written to BAR2. One entry per
+// packet, 128 bytes: a metadata descriptor, the TX descriptor, then the first 96 bytes of the
+// frame inline. Configured as inline headers, 128-byte entries, two descriptors before the
+// header (the only layout supported here; anything else keeps host-memory TX).
+const SQ_PLACEMENT_DEV: u8 = 0x03;
+const LLQ_HEADER_INLINE: u16 = 0x0001;
+const LLQ_ENTRY_128: u16 = 0x0001;
+const LLQ_DESCS_2: u16 = 0x0002;
+const LLQ_ENTRY_SIZE: usize = 128;
+const LLQ_INLINE: usize = 96; // LLQ_ENTRY_SIZE - two 16-byte descriptors
+/// TX descriptor byte 2: this is a metadata descriptor (len_ctrl bit 23).
+const TX_META_DESC: u8 = 0x80;
+/// TX descriptor byte 3 (len_ctrl bits 31:24): phase 0x01, FIRST 0x04, LAST 0x08, COMP_REQ 0x10.
+const TX_FLAG_FIRST: u8 = 0x04;
+const TX_FLAG_LAST: u8 = 0x08;
+const TX_FLAG_COMP_REQ: u8 = 0x10;
 // CREATE_CQ poll mode (matches iPXE, the proven-working c6i config): cq_caps_1 = 0 (no
 // interrupt_mode) and msix_vector = NONE. The c6i firmware accepts this once the HOST_INFO
 // driver_version is set (see set_host_attributes) -- that, not the CQ command, was the gate.
@@ -416,8 +440,10 @@ impl AdminQueue {
 
 // ---- IO queues -----------------------------------------------------------------
 
-/// A created IO queue (CQ or SQ): device index + MMIO doorbell offset + its DMA ring.
+/// A created IO queue (CQ or SQ): device index + MMIO doorbell offset + its DMA ring, and for
+/// an LLQ (device-memory) SQ the offset of its entries in BAR2.
 struct IoQueue {
+    llqe: Option<u64>,
     idx: u16,
     db_off: u32,
     dma: Dma,
@@ -454,7 +480,12 @@ unsafe fn create_cq(
     let resp = admin.submit(pci, &cmd)?;
     let idx = u16::from_le_bytes([resp[8], resp[9]]);
     let db_off = u32::from_le_bytes([resp[16], resp[17], resp[18], resp[19]]);
-    Ok(IoQueue { idx, db_off, dma })
+    Ok(IoQueue {
+        llqe: None,
+        idx,
+        db_off,
+        dma,
+    })
 }
 
 /// CREATE_SQ: allocate the submission ring and register it against `cq_idx`.
@@ -465,20 +496,38 @@ unsafe fn create_sq(
     depth: u16,
     cq_idx: u16,
     direction: u8,
+    llq: bool,
 ) -> Result<IoQueue, Status> {
+    // An LLQ SQ's entries live in BAR2; the host ring is still allocated (unused) so the
+    // queue's lifetime handling is the same either way.
     let dma = Dma::alloc(pci, depth as usize * SQ_DESC_SIZE)?;
     let mut cmd = [0u8; 64];
     cmd[2] = OP_CREATE_SQ;
     cmd[4] = direction; // sq_identity.sq_direction
-    cmd[6] = SQ_PLACEMENT_HOST; // sq_caps_2.placement_policy
+    cmd[6] = if llq {
+        SQ_PLACEMENT_DEV
+    } else {
+        SQ_PLACEMENT_HOST
+    }; // sq_caps_2.placement_policy
     cmd[7] = SQ_PHYS_CONTIG; // sq_caps_3.is_physically_contiguous
     cmd[8..10].copy_from_slice(&cq_idx.to_le_bytes());
     cmd[10..12].copy_from_slice(&depth.to_le_bytes());
-    write_mem_addr(&mut cmd, 12, dma.dev); // sq_ba (head_writeback at 20 left zero)
+    if !llq {
+        // sq_ba (head_writeback at 20 left zero). Left zero for an LLQ, as Linux does: the
+        // entries are written to device memory (iPXE 0336e29).
+        write_mem_addr(&mut cmd, 12, dma.dev);
+    }
     let resp = admin.submit(pci, &cmd)?;
+    // create_sq response: sq_idx @8, sq_doorbell_offset @12, llq_descriptors_offset @16.
     let idx = u16::from_le_bytes([resp[8], resp[9]]);
     let db_off = u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]);
-    Ok(IoQueue { idx, db_off, dma })
+    let llqe = llq.then(|| u64::from(u32::from_le_bytes([resp[16], resp[17], resp[18], resp[19]])));
+    Ok(IoQueue {
+        llqe,
+        idx,
+        db_off,
+        dma,
+    })
 }
 
 /// Configure the AENQ groups like Linux does: read the supported groups, then enable them
@@ -512,10 +561,12 @@ unsafe fn set_host_attributes(pci: &PciIoProtocol, admin: &mut AdminQueue) -> Re
     // ena_spec_version (u16 at 184) = major 2, minor 0. CRITICAL on c6i/Nitro-v4: the
     // firmware gates CREATE_CQ on a real driver_version (u32 at 172) -- a zero version
     // (what a from-scratch driver leaves) makes CREATE_CQ fail with UNKNOWN_ERROR even
-    // though HOST_ATTRIBUTES itself succeeds. driver_version major byte must be >= 2
-    // (per the iPXE c6i fix). Layout: major[7:0] minor[15:8] sub_minor[23:16].
+    // though HOST_ATTRIBUTES itself succeeds. Keep it EXACTLY 2: AWS's ENA team told iPXE that
+    // "at least some deployed versions of the ENA firmware still have the defect that requires
+    // us to report an operating system version number of 2" (iPXE f88761e); the firmware reads
+    // the field as a magic number, so a "newer" version such as 2.2.9 is not safer.
     wr_u32(info.host, 0, 1); // ENA_ADMIN_OS_LINUX
-    wr_u32(info.host, 172, 0x0000_0002); // driver_version 2.0.0 (major 2)
+    wr_u32(info.host, 172, 0x0000_0002); // driver_version: the magic 2
     wr_u16(info.host, 184, 0x0200);
     let mut cmd = [0u8; 64];
     cmd[2] = OP_SET_FEATURE;
@@ -534,8 +585,9 @@ pub struct Ena {
     pci: *const PciIoProtocol,
     mac: [u8; 6],
     pub mtu: u32,
-    depth: u16,         // IO ring depth, queried from the device (see DEPTH_MIN/MAX)
-    _admin: AdminQueue, // kept so its DMA isn't freed
+    depth: u16,        // IO ring depth (RING_DEPTH: == the fill levels)
+    caps: u32,         // CAPS register: the reset timeout for the ExitBootServices reset
+    admin: AdminQueue, // its DMA stays mapped; the ExitBootServices teardown submits on it
     rx_cq: IoQueue,
     rx_sq: IoQueue,
     tx_cq: IoQueue,
@@ -551,7 +603,16 @@ pub struct Ena {
     tx_cq_head: u16,
     tx_cq_phase: u8,
     tx_caller: [*const c_void; TX_FILL as usize],
+    /// BAR2's physical base (on-device memory), when TX uses an LLQ.
+    mem_base: u64,
+    // Bring-up trace: the first DIAG_PACKETS transmits / receives / TX completions are logged.
+    diag_tx: u8,
+    diag_rx: u8,
+    diag_txc: u8,
 }
+
+/// How many transmits, receives and TX completions the bring-up trace logs.
+const DIAG_PACKETS: u8 = 3;
 
 impl Ena {
     pub fn mac(&self) -> [u8; 6] {
@@ -619,6 +680,10 @@ impl Ena {
         if req_id < self.rx_bufs.len() {
             self.post_rx(req_id); // recycle
         }
+        if self.diag_rx < DIAG_PACKETS {
+            self.diag_rx += 1;
+            log!("rx #{}: {length} bytes (req_id {req_id})", self.diag_rx);
+        }
         Some(n)
     }
 
@@ -639,12 +704,45 @@ impl Ena {
         let n = len.min(BUF_SIZE);
         core::ptr::copy_nonoverlapping(data, self.tx_bufs[bslot].host, n);
         let dev = self.tx_bufs[bslot].dev;
-        let d = self.tx_sq.dma.host.add(slot * SQ_DESC_SIZE);
-        let phase = (self.tx_sq_phase as u32 & 1) << 24;
-        wr_u32(d, 0, (n as u32 & 0xffff) | phase | TX_LEN_CTRL_FLAGS); // len_ctrl
-        wr_u32(d, 4, 0); // meta_ctrl
-        wr_u32(d, 8, dev as u32); // buff_addr_lo
-        wr_u32(d, 12, (dev >> 32) as u32 & 0xffff); // buff_addr_hi, header_length = 0
+        if let Some(llqe) = self.tx_sq.llqe {
+            // LLQ: build the 128-byte entry, then copy it to its slot in BAR2. A metadata
+            // descriptor (no information beyond its own existence, but newer hardware requires
+            // it: iPXE c1badf7) carries FIRST; the TX descriptor carries LAST and COMP_REQ and
+            // references the bytes past the inlined head.
+            let phase = self.tx_sq_phase & 1;
+            let inl = n.min(LLQ_INLINE);
+            let mut e = [0u8; LLQ_ENTRY_SIZE];
+            e[2] = TX_META_DESC;
+            e[3] = TX_FLAG_FIRST | phase;
+            let rest = dev + inl as u64;
+            e[16..18].copy_from_slice(&((n - inl) as u16).to_le_bytes()); // length past the head
+            e[19] = TX_FLAG_LAST | TX_FLAG_COMP_REQ | phase;
+            e[24..32].copy_from_slice(&rest.to_le_bytes()); // buff_addr (< 2^48)
+            e[31] = inl as u8; // header_length (len_ctrl's top byte of buff_addr_hi_hdr_sz)
+            core::ptr::copy_nonoverlapping(self.tx_bufs[bslot].host, e.as_mut_ptr().add(32), inl);
+            fence(Ordering::SeqCst);
+            // 16 x 64-bit writes straight to on-device memory (UEFI identity-maps MMIO).
+            let dst = (self.mem_base + llqe + (slot * LLQ_ENTRY_SIZE) as u64) as *mut u64;
+            for i in 0..LLQ_ENTRY_SIZE / 8 {
+                let w = u64::from_le_bytes(e[i * 8..i * 8 + 8].try_into().unwrap());
+                core::ptr::write_volatile(dst.add(i), w);
+            }
+            if self.diag_tx < DIAG_PACKETS {
+                self.diag_tx += 1;
+                log!(
+                    "tx #{}: {n} bytes, {inl} inline, LLQ slot {slot} at 0x{:x}",
+                    self.diag_tx,
+                    dst as u64
+                );
+            }
+        } else {
+            let d = self.tx_sq.dma.host.add(slot * SQ_DESC_SIZE);
+            let phase = (self.tx_sq_phase as u32 & 1) << 24;
+            wr_u32(d, 0, (n as u32 & 0xffff) | phase | TX_LEN_CTRL_FLAGS); // len_ctrl
+            wr_u32(d, 4, 0); // meta_ctrl
+            wr_u32(d, 8, dev as u32); // buff_addr_lo
+            wr_u32(d, 12, (dev >> 32) as u32 & 0xffff); // buff_addr_hi, header_length = 0
+        }
         fence(Ordering::SeqCst);
         self.tx_caller[bslot] = caller;
         self.tx_sq_tail = self.tx_sq_tail.wrapping_add(1);
@@ -672,7 +770,73 @@ impl Ena {
         if self.tx_cq_head.is_multiple_of(self.depth) {
             self.tx_cq_phase ^= 1;
         }
+        if self.diag_txc < DIAG_PACKETS {
+            self.diag_txc += 1;
+            log!("tx completion #{}", self.diag_txc);
+        }
         Some(caller)
+    }
+
+    /// Release the IO queues, then reset (see [`on_exit_boot_services`]). Linux's order on
+    /// close + remove: each queue pair's SQ, then its CQ (TX first), then the device reset.
+    /// A failed command surrenders to the reset, which stops the device on its own.
+    unsafe fn teardown(&mut self) {
+        let pci = &*self.pci;
+        let pairs = [
+            (self.tx_sq.idx, SQ_DIR_TX, self.tx_cq.idx),
+            (self.rx_sq.idx, SQ_DIR_RX, self.rx_cq.idx),
+        ];
+        'queues: for (sq, dir, cq) in pairs {
+            // DESTROY_SQ: ena_admin_sq { sq_idx u16 @4, sq_identity u8 @6 (direction [7:5]) }.
+            let mut c = [0u8; 64];
+            c[2] = OP_DESTROY_SQ;
+            c[4..6].copy_from_slice(&sq.to_le_bytes());
+            c[6] = dir;
+            // DESTROY_CQ: cq_idx u16 @4.
+            let mut d = [0u8; 64];
+            d[2] = OP_DESTROY_CQ;
+            d[4..6].copy_from_slice(&cq.to_le_bytes());
+            for cmd in [&c, &d] {
+                if self.admin.submit(pci, cmd).is_err() {
+                    break 'queues;
+                }
+            }
+        }
+        let _ = reset(pci, self.caps);
+        // The readless MMIO response address (ena_com_mmio_reg_read_request_destroy).
+        reg_write32(pci, regs::MMIO_RESP_LO, 0);
+        reg_write32(pci, regs::MMIO_RESP_HI, 0);
+    }
+}
+
+// ---- ExitBootServices: stop DMA before the OS owns the memory ---------------------------
+
+/// Tear the device down at ExitBootServices, as Linux does on close + remove: destroy the IO
+/// queues, then reset the device. Its RX buffers are posted into boot-services memory the OS
+/// is about to reuse, and a frame arriving before Linux's ena probe would otherwise be DMA'd
+/// into it. Admin commands use the admin queue's pre-allocated DMA and Stall-based polling only
+/// (no allocation, as ExitBootServices requires). No logging: QUIET is set first.
+unsafe extern "efiapi" fn on_exit_boot_services(_e: Event, ctx: Option<NonNull<c_void>>) {
+    QUIET.store(true, Ordering::Relaxed);
+    if let Some(c) = ctx {
+        (*(c.as_ptr() as *mut Ena)).teardown();
+    }
+}
+
+/// Arm the ExitBootServices teardown for `ena`, which must stay at this address (the SNP
+/// device it lives in is leaked) for the life of boot services.
+pub unsafe fn arm_exit_boot_services(ena: *mut Ena) {
+    match boot::create_event(
+        EventType::SIGNAL_EXIT_BOOT_SERVICES,
+        Tpl::NOTIFY,
+        Some(on_exit_boot_services),
+        NonNull::new(ena.cast()),
+    ) {
+        Ok(_) => log!("ExitBootServices teardown armed"),
+        Err(e) => log!(
+            "ExitBootServices hook FAILED: {:?} (device left running)",
+            e.status()
+        ),
     }
 }
 
@@ -760,60 +924,92 @@ pub unsafe fn probe(pci: &PciIoProtocol) -> Result<Ena, Status> {
         Err(e) => log!("!! set host attributes failed: {e:?}"),
     }
 
-    // Query MAX_QUEUES_EXT for the device's real max CQ depth; we size our rings from it
-    // (iPXE's fixed 32 is below the modern-Nitro minimum). Falls back to DEPTH_MAX.
-    let mut dev_cq_depth: u16 = DEPTH_MAX;
-    {
-        let mut q = [0u8; 64];
-        q[2] = OP_GET_FEATURE;
-        q[17] = FEAT_MAX_QUEUES_EXT;
-        q[18] = MAX_QUEUES_EXT_VER;
-        match admin.submit(pci, &q) {
-            Ok(r) => {
-                // GET_FEATURE response: feature data at [8]; queue_ext_feature_desc =
-                // version[8] + reserved[9..12] + fields at [12]. Depths: tx_cq @ [32],
-                // rx_cq @ [40] (fields offset +20 / +28).
-                let u32at = |o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
-                let (txd, rxd) = (u32at(32), u32at(40));
-                log!(
-                    "MAX_QUEUES_EXT: tx_cq_num={} rx_cq_num={} tx_cq_depth={txd} rx_cq_depth={rxd}",
-                    u32at(16),
-                    u32at(24)
-                );
-                dev_cq_depth = txd.min(rxd).min(u32::from(u16::MAX)) as u16;
-            }
-            Err(e) => log!("!! MAX_QUEUES_EXT query failed: {e:?}"),
-        }
+    // DEVICE_ATTRIBUTES supported_features (device_attr_feature_desc at [8], +8): LLQ is bit 4.
+    let features = u32::from_le_bytes([resp[16], resp[17], resp[18], resp[19]]);
+    // BAR2 is the on-device memory LLQ entries are written to: its physical base, or none. The
+    // entries are written straight to that address (as iPXE does), not through PciIo Mem.Write,
+    // which i7ie's firmware rejects for BAR2 (INVALID_PARAMETER) while c6i's accepts it.
+    let mut bars = [0u32; 6];
+    for (i, b) in bars.iter_mut().enumerate() {
+        let _ = (pci.pci.read)(
+            pci,
+            PciWidth::U32,
+            0x10 + 4 * i as u32,
+            1,
+            (b as *mut u32).cast(),
+        );
     }
+    log!(
+        "BARs: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+        bars[0],
+        bars[1],
+        bars[2],
+        bars[3],
+        bars[4],
+        bars[5]
+    );
+    let mem_base = {
+        let lo = bars[2];
+        let is64 = (lo >> 1) & 0x3 == 0x2;
+        let base = u64::from(lo & !0xf) | if is64 { u64::from(bars[3]) << 32 } else { 0 };
+        (lo & 0x1 == 0 && base != 0).then_some(base)
+    };
+    let bar2 = mem_base.is_some();
 
-    // Negotiate LLQ (feature 4): on Nitro v4+ (c6i) the firmware appears to gate IO queue
-    // creation on the placement-policy handshake even for host-memory queues. Read the
-    // supported control fields, then SET_FEATURE the Linux defaults. Best-effort.
+    // Negotiate LLQ (feature 4). Always attempted: on Nitro v4 (c6i) the firmware appears to
+    // gate IO queue creation on this handshake even for host-memory queues. GET the supported
+    // options, then SET inline headers, 128-byte entries, two descriptors before the header,
+    // the lowest supported stride, and the device's `mode` echoed back unchanged (as iPXE
+    // does; leaving it zero is rejected with ILLEGAL_PARAMETER on Nitro v5, i7ie). TX uses the
+    // LLQ if the SET succeeds, BAR2 is present and that layout is supported; otherwise TX stays
+    // in host memory. Newer hardware requires LLQ TX (iPXE c1badf7): i7ie refuses a host-memory
+    // TX SQ (CREATE_SQ status 6).
+    let mut llq = false;
     {
         let mut g = [0u8; 64];
         g[2] = OP_GET_FEATURE;
         g[17] = FEAT_LLQ;
         match admin.submit(pci, &g) {
             Ok(r) => {
-                // ena_admin_feature_llq_desc at [8]. supported control fields:
+                // ena_admin_feature_llq_desc at [8]: supported header @16, entry size @20,
+                // descs before header @24, stride @28; mode (accel) @36.
                 let u32at = |o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
                 let u16at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+                let (hdr, size, descs, stride, mode) =
+                    (u16at(16), u16at(20), u16at(24), u16at(28), u16at(36));
                 log!(
-                    "LLQ: num={} depth={} hdr_loc_sup=0x{:x} entry_sz_sup=0x{:x} desc_num_sup=0x{:x} stride_sup=0x{:x}",
-                    u32at(8), u32at(12), u16at(16), u16at(20), u16at(24), u16at(28)
+                    "LLQ: num={} depth={} hdr_loc_sup=0x{hdr:x} entry_sz_sup=0x{size:x} desc_num_sup=0x{descs:x} stride_sup=0x{stride:x} mode=0x{mode:x} features=0x{features:08x} bar2={bar2}",
+                    u32at(8),
+                    u32at(12)
                 );
-                // SET_FEATURE(LLQ) with Linux's defaults: inline header (1), 128B entry
-                // (1), 2 descs-before-header (2), multiple-descs-per-entry stride (2).
-                // ena_admin_feature_llq_desc enabled fields in the SET command (data @ [20]).
+                // SET: ena_admin_feature_llq_desc at request [20]; enabled fields at +2.
+                let stride_en = stride & stride.wrapping_neg(); // lowest supported option
                 let mut s = [0u8; 64];
                 s[2] = OP_SET_FEATURE;
                 s[17] = FEAT_LLQ;
-                s[30..32].copy_from_slice(&1u16.to_le_bytes()); // header_location_ctrl_enabled
-                s[34..36].copy_from_slice(&1u16.to_le_bytes()); // entry_size_ctrl_enabled
-                s[38..40].copy_from_slice(&2u16.to_le_bytes()); // desc_num_before_header_enabled
-                s[42..44].copy_from_slice(&2u16.to_le_bytes()); // descriptors_stride_ctrl_enabled
+                s[30..32].copy_from_slice(&LLQ_HEADER_INLINE.to_le_bytes()); // header_location_ctrl_enabled
+                s[34..36].copy_from_slice(&LLQ_ENTRY_128.to_le_bytes()); // entry_size_ctrl_enabled
+                s[38..40].copy_from_slice(&LLQ_DESCS_2.to_le_bytes()); // desc_num_before_header_enabled
+                s[42..44].copy_from_slice(&stride_en.to_le_bytes()); // descriptors_stride_ctrl_enabled
+                s[48..50].copy_from_slice(&mode.to_le_bytes()); // mode, echoed
                 match admin.submit(pci, &s) {
-                    Ok(_) => log!("LLQ SET ok"),
+                    Ok(_) => {
+                        // Not gated on the LLQ bit in supported_features: i7ie (Nitro v5)
+                        // does not report it there, yet accepts this SET and requires LLQ TX
+                        // (it refuses a host-memory TX SQ). The accepted SET is the evidence.
+                        llq = bar2
+                            && hdr & LLQ_HEADER_INLINE != 0
+                            && size & LLQ_ENTRY_128 != 0
+                            && descs & LLQ_DESCS_2 != 0;
+                        log!(
+                            "LLQ SET ok (stride 0x{stride_en:x}); TX in {}",
+                            if llq {
+                                "device memory (LLQ)"
+                            } else {
+                                "host memory"
+                            }
+                        );
+                    }
                     Err(e) => log!("!! LLQ SET failed: {e:?}"),
                 }
             }
@@ -821,25 +1017,25 @@ pub unsafe fn probe(pci: &PciIoProtocol) -> Result<Ena, Status> {
         }
     }
 
-    // Ring depth from the device max, bounded for sanity. SQ and CQ share it.
-    let depth = dev_cq_depth.clamp(DEPTH_MIN, DEPTH_MAX);
-    log!("using IO ring depth {depth} (device max {dev_cq_depth})");
+    let depth = RING_DEPTH;
+    log!("using IO ring depth {depth}");
 
     // Create one TX and one RX IO queue pair (TX first, matching iPXE). Order: CQ
     // first, then its SQ (the SQ references the CQ by index). Doorbells come back in
     // the responses. We poll the rings (msix vector = none).
     log!("creating IO queues (depth {depth})...");
     let tx_cq = create_cq(pci, &mut admin, depth, TX_CDESC_WORDS, ENA_MSIX_NONE)?;
-    let tx_sq = create_sq(pci, &mut admin, depth, tx_cq.idx, SQ_DIR_TX)?;
+    let tx_sq = create_sq(pci, &mut admin, depth, tx_cq.idx, SQ_DIR_TX, llq)?;
     log!(
-        "  tx: cq idx={} db=0x{:x}  sq idx={} db=0x{:x}",
+        "  tx: cq idx={} db=0x{:x}  sq idx={} db=0x{:x} llq={:x?}",
         tx_cq.idx,
         tx_cq.db_off,
         tx_sq.idx,
-        tx_sq.db_off
+        tx_sq.db_off,
+        tx_sq.llqe
     );
     let rx_cq = create_cq(pci, &mut admin, depth, RX_CDESC_WORDS, ENA_MSIX_NONE)?;
-    let rx_sq = create_sq(pci, &mut admin, depth, rx_cq.idx, SQ_DIR_RX)?;
+    let rx_sq = create_sq(pci, &mut admin, depth, rx_cq.idx, SQ_DIR_RX, false)?;
     log!(
         "  rx: cq idx={} db=0x{:x}  sq idx={} db=0x{:x}",
         rx_cq.idx,
@@ -868,7 +1064,8 @@ pub unsafe fn probe(pci: &PciIoProtocol) -> Result<Ena, Status> {
         mac,
         mtu,
         depth,
-        _admin: admin,
+        caps,
+        admin,
         rx_cq,
         rx_sq,
         tx_cq,
@@ -884,6 +1081,10 @@ pub unsafe fn probe(pci: &PciIoProtocol) -> Result<Ena, Status> {
         tx_cq_head: 0,
         tx_cq_phase: 1,
         tx_caller: [core::ptr::null(); TX_FILL as usize],
+        mem_base: mem_base.unwrap_or(0),
+        diag_tx: 0,
+        diag_rx: 0,
+        diag_txc: 0,
     })
 }
 

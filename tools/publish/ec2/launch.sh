@@ -36,6 +36,10 @@ Options:
   --instance-type <t>  override the instance type (default: derived from the AMI
                        architecture -- c6i.large for x86_64, c7g.medium for arm64)
   --name <n>           Name tag for the instance (default: ${NAME})
+  --root-size <GiB>    root EBS volume size in GiB (default: the AMI's, 1 GiB). A
+                       stage2 payload fills the free space with its partitions (/data
+                       grows to the volume). Growing the volume later changes /data's
+                       key: /data starts empty.
   --spot               request a spot instance (up to ~90% cheaper). NOTE: a one-time
                        spot instance cannot stop, so it always TERMINATES on poweroff
                        and its console log is lost -- omit --spot when debugging a boot.
@@ -59,6 +63,7 @@ EOF
 
 REGION="${DEFAULT_REGION}"
 INSTANCE_TYPE=""
+ROOT_SIZE=""
 SPOT=false
 TAIL=false
 STOP=false
@@ -73,6 +78,8 @@ while [ $# -gt 0 ]; do
         --instance-type=*) INSTANCE_TYPE="${1#*=}"; shift ;;
         --name)            NAME="${2:?--name needs a value}"; shift 2 ;;
         --name=*)          NAME="${1#*=}"; shift ;;
+        --root-size)       ROOT_SIZE="${2:?--root-size needs a value}"; shift 2 ;;
+        --root-size=*)     ROOT_SIZE="${1#*=}"; shift ;;
         --spot)            SPOT=true; shift ;;
         --tail)            TAIL=true; shift ;;
         --stop)            STOP=true; shift ;;
@@ -95,6 +102,7 @@ CONFIG_FILE="$2"
 # ---- preflight ----
 require_cmd aws "install the AWS CLI"
 [ -f "${CONFIG_FILE}" ] || die "config file not found: ${CONFIG_FILE}"
+case "${ROOT_SIZE}" in ""|*[!0-9]*|0*) [ -z "${ROOT_SIZE}" ] || die "--root-size: expected a whole number of GiB, got '${ROOT_SIZE}'" ;; esac
 aws sts get-caller-identity >/dev/null 2>&1 \
     || die "AWS credentials not working (aws sts get-caller-identity failed); run 'aws configure' or set AWS_PROFILE"
 
@@ -102,8 +110,9 @@ exec 3>&1 1>&2
 
 # Resolve the AMI architecture to pick a sensible default instance type, and to
 # fail early if the AMI ID is wrong/not visible in this region.
-ARCH=$(aws ec2 describe-images --region "${REGION}" --image-ids "${AMI_ID}" \
-    --query 'Images[0].Architecture' --output text 2>/dev/null || echo "")
+# The root device name is what --root-size's block device mapping overrides.
+read -r ARCH ROOT_DEVICE < <(aws ec2 describe-images --region "${REGION}" --image-ids "${AMI_ID}" \
+    --query 'Images[0].[Architecture,RootDeviceName]' --output text 2>/dev/null || echo "")
 [ -n "${ARCH}" ] && [ "${ARCH}" != "None" ] \
     || die "AMI ${AMI_ID} not found in ${REGION} (wrong region, or not shared with this account?)"
 if [ -z "${INSTANCE_TYPE}" ]; then
@@ -134,6 +143,11 @@ RUN_ARGS=(
     # start/stop/reboot instances carrying it.
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${NAME}},{Key=Project,Value=lockboot}]"
 )
+# Only the size is overridden; the rest of the root mapping (snapshot, type, delete on
+# termination) comes from the AMI.
+if [ -n "${ROOT_SIZE}" ]; then
+    RUN_ARGS+=(--block-device-mappings "[{\"DeviceName\":\"${ROOT_DEVICE}\",\"Ebs\":{\"VolumeSize\":${ROOT_SIZE}}}]")
+fi
 if [ "${SPOT}" = "true" ]; then
     RUN_ARGS+=(--instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time"}}')
 fi

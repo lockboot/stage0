@@ -78,6 +78,11 @@ HOST_CRATES := stage0-sign
 fmt-fix: docker-build-base ## Apply rustfmt across all crates (no --check)
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c '\
 		for c in $(UEFI_CRATES) $(HOST_CRATES); do cargo fmt --manifest-path crates/$$c/Cargo.toml; done'
+# Re-lock each crate's own entry (after a version bump); every dependency stays as locked.
+.PHONY: update-lock
+update-lock: docker-build-base
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c '\
+		set -e; for c in $(UEFI_CRATES) $(HOST_CRATES); do cargo update --workspace --manifest-path crates/$$c/Cargo.toml; done'
 # ena.efi + gvnic.efi are include_bytes!'d by the stage0 crate, so they must exist before clippy/check can
 # compile it (a clean CI checkout has no build/ artifacts; a warm local tree hid this).
 ci: docker-build-base build/x86_64/ena.efi build/x86_64/gvnic.efi

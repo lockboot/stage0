@@ -1,6 +1,6 @@
 [package]
 name = "stage0"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -13,6 +13,9 @@ license = "MIT OR Apache-2.0"
 # default (the milestone log + boot-clock timestamps suffice); build with
 # `--features verbose` to debug DNS/TCP/HTTP behaviour.
 verbose = []
+# TEMPORARY DIAGNOSTIC (console_probe.rs): report where console output goes (ConOut, SerialIo
+# handles, ACPI SPCR) and write it on every channel. For cloud probes only, never a release.
+console-probe = []
 
 [dependencies]
 # UEFI runtime: entry point, boot services, protocols (HTTP, TCG2, LoadImage).
@@ -39,6 +42,15 @@ ed25519-compact = { version = "2", default-features = false }
 
 # Error type at the TpmTransport boundary (vaportpm-attest uses anyhow::Result).
 anyhow = { version = "1.0", default-features = false }
+
+# HTTP/1.1 + TLS 1.3 (http.rs): the shared lockboot-http client from lockboot/common, the same
+# code stage1 runs (rustls no_std unbuffered client, RustCrypto provider, webpki-roots, TLS 1.3
+# only). Pinned to an immutable SHA + a `version` guard, like vaportpm (lockboot/common#1's head
+# until common is tagged; then its release commit).
+lockboot-http = { git = "https://github.com/lockboot/common", rev = "aee4f3408bd4138cfbd60941f748c9aafeb10766", version = "=0.1.0" }
+# lockboot-http's crypto provider draws randomness via getrandom 0.2, which has no UEFI backend;
+# rng.rs registers one (TPM2_GetRandom over EFI_TCG2). Same major version as lockboot-http's.
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }
 
 [profile.release]
 opt-level = "s"

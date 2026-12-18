@@ -91,7 +91,7 @@ Each arch entry is `{ "payload": {…} }` (needs `url` **and exactly one** of `s
 | Field | In | Type | Rules |
 |---|---|---|---|
 | `x86_64` / `aarch64` | `_stage1` | object | per-arch union entry; the running arch's must be present |
-| `url` | payload / manifest | `string`/list | `http://…`, printable ASCII (TLS is not used) |
+| `url` | payload / manifest | `string`/list | `http://…` or `https://…` (TLS 1.3; redirects followed), printable ASCII |
 | `sha256` | payload | `string` | exactly 64 hex characters |
 | `ed25519` | payload / manifest | `string` | base64 of a 32-byte public key |
 | `sig_url` | payload / manifest | `string`/list | optional (signed mode); signature location, `{sha256}` → payload/manifest hash. Defaults to `<url>.sig` |
