@@ -11,7 +11,7 @@ pcr-replay.py platforms/ec2/ec2-x86_64-nitro456.replay.json stage0.replay.json \
 
 | File | Covers | PCR0 | PCR1 | Verified |
 |---|---|---|---|---|
-| `ec2-x86_64-nitro456.replay.json` | x86_64 Nitro v4+ (NitroTPM attestation starts at v4) **without local NVMe instance store** | `737f767a` | per instance (root EBS volume) | c6i.large (v4) and c8i.large (v6): identical PCR0-2 measurements; full chain on c6i.large, 2026-12-15 (cloudtest `c8b418b52732`) and 2026-12-18 over HTTPS (`c3041f8038c0`) |
+| `ec2-x86_64-nitro456.replay.json` | x86_64 Nitro v4+ (NitroTPM attestation starts at v4) **without local NVMe instance store** | `737f767a` | per instance (root EBS volume) | c6i.large (v4) and c8i.large (v6): identical PCR0-2 measurements; full chain on c6i.large, 2026-12-15 (cloudtest `c8b418b52732`) and 2026-12-18 over HTTPS (`c3041f8038c0`); full chain on c8i.large, 2026-12-18 over HTTPS (`f96f85d31380`) |
 
 The file re-derives every PCR0-2 event from its logged bytes except the firmware blob in PCR0,
 which is pinned, and the NVMe boot option in PCR1, which is derived from the attestation's
