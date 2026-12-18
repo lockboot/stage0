@@ -77,25 +77,24 @@ jobs:
             gh api repos/${{ github.repository }}/actions/artifacts/${ARTIFACT_ID}/zip > stage0-${arch}.zip
           done
 
-      # One attestation covering the release zips, every file inside them, and the released
-      # harness script. Consumers can verify a zip and extract from it, or verify an extracted file
+      # One attestation covering the release zips, every file inside them, and the platform
+      # files. Consumers can verify a zip and extract from it, or verify an extracted file
       # on its own (`gh attestation verify BOOTX64.EFI --repo ...`). Subjects are named via a
       # checksums file so the per-arch copies of same-named files stay distinguishable
       # (x86_64/... vs aarch64/...); verification itself matches by digest.
-      - name: List attestation subjects (zips + their contents + qemu-test.sh)
+      - name: List attestation subjects (zips + their contents + platform files)
         run: |
           for arch in x86_64 aarch64; do
             mkdir -p "contents/$arch" && unzip -q "stage0-$arch.zip" -d "contents/$arch"
           done
           {
             sha256sum stage0-x86_64.zip stage0-aarch64.zip
-            (cd tools && sha256sum qemu-test.sh)
             (cd platforms && sha256sum */*.replay.json)
             (cd contents && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
           } > subjects.sha256
           cat subjects.sha256
 
-      - name: Attest stage0 zips, their contents, and qemu-test.sh
+      - name: Attest stage0 zips, their contents, and the platform files
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
           subject-checksums: subjects.sha256
@@ -107,13 +106,12 @@ jobs:
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
         with:
           tag_name: ${{ github.ref_name }}
-          # Ship the droppable test harness alongside the boot disks so downstreams
-          # can test their payloads under this stage0 release, and the cloud platform files
-          # (PCR0-2 per machine type) that head every replay chain.
+          # The boot disks, and the cloud platform files (PCR0-2 per machine type) that head
+          # every replay chain. The test harness ships as the harness image (release-harness
+          # below, qemu-test.sh as its entrypoint), not as a standalone script.
           files: |
             stage0-x86_64.zip
             stage0-aarch64.zip
-            tools/qemu-test.sh
             platforms/*/*.replay.json
           draft: true
           prerelease: true
