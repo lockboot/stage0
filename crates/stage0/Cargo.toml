@@ -13,6 +13,9 @@ license = "MIT OR Apache-2.0"
 # default (the milestone log + boot-clock timestamps suffice); build with
 # `--features verbose` to debug DNS/TCP/HTTP behaviour.
 verbose = []
+# TEMPORARY DIAGNOSTIC (console_probe.rs): report where console output goes (ConOut, SerialIo
+# handles, ACPI SPCR) and write it on every channel. For cloud probes only, never a release.
+console-probe = []
 
 [dependencies]
 # UEFI runtime: entry point, boot services, protocols (HTTP, TCG2, LoadImage).

@@ -21,6 +21,8 @@
 extern crate alloc;
 
 mod config;
+#[cfg(feature = "console-probe")]
+mod console_probe;
 mod dns4;
 mod embedded;
 mod http;
@@ -88,6 +90,8 @@ fn run() -> Result<(), Status> {
     // Calibrate the boot-relative clock first so every log line below is stamped.
     timing::init();
     crate::slog!("stage0: version: {}", env!("CARGO_PKG_VERSION"));
+    #[cfg(feature = "console-probe")]
+    console_probe::run();
     // Before anything event-driven (the network stack runs on timer events): supply a LAPIC tick
     // if the firmware's own never arrives (GCE's PIT-driven firmware under Intel TDX).
     #[cfg(target_arch = "x86_64")]
