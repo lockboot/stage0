@@ -21,16 +21,25 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{fence, Ordering};
+use core::ptr::NonNull;
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 
-use uefi::boot;
-use uefi::Status;
+use uefi::boot::{self, EventType, Tpl};
+use uefi::{Event, Status};
 
 use crate::pci::{PciAttrOp, PciIoProtocol, PciMapOp, PciWidth, PCI_ATTR_BUS_MASTER};
 
+/// Set at ExitBootServices: from then on `log!` is a no-op, so the teardown's shared paths
+/// (MMIO helpers, admin submit, reset) never touch a console the OS may already own.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
 /// `uefi::println!` with an `ena:` prefix; no alloc, writes straight to the console.
 macro_rules! log {
-    ($($a:tt)*) => { uefi::println!("ena: {}", format_args!($($a)*)) };
+    ($($a:tt)*) => {
+        if !QUIET.load(Ordering::Relaxed) {
+            uefi::println!("ena: {}", format_args!($($a)*))
+        }
+    };
 }
 
 /// AWS PCI vendor id. Every Nitro ENA function reports this; `supported()` gates on it.
@@ -80,7 +89,9 @@ const CAPS_RESET_TIMEOUT_MASK: u32 = 0x3e;
 
 // Admin opcodes (ena_admin_aq_opcode).
 const OP_CREATE_SQ: u8 = 1;
+const OP_DESTROY_SQ: u8 = 2;
 const OP_CREATE_CQ: u8 = 3;
+const OP_DESTROY_CQ: u8 = 4;
 const OP_GET_FEATURE: u8 = 8;
 const OP_SET_FEATURE: u8 = 9;
 // Feature ids (ena_admin_aq_feature_id).
@@ -534,8 +545,9 @@ pub struct Ena {
     pci: *const PciIoProtocol,
     mac: [u8; 6],
     pub mtu: u32,
-    depth: u16,         // IO ring depth, queried from the device (see DEPTH_MIN/MAX)
-    _admin: AdminQueue, // kept so its DMA isn't freed
+    depth: u16,        // IO ring depth, queried from the device (see DEPTH_MIN/MAX)
+    caps: u32,         // CAPS register: the reset timeout for the ExitBootServices reset
+    admin: AdminQueue, // its DMA stays mapped; the ExitBootServices teardown submits on it
     rx_cq: IoQueue,
     rx_sq: IoQueue,
     tx_cq: IoQueue,
@@ -673,6 +685,68 @@ impl Ena {
             self.tx_cq_phase ^= 1;
         }
         Some(caller)
+    }
+
+    /// Release the IO queues, then reset (see [`on_exit_boot_services`]). Linux's order on
+    /// close + remove: each queue pair's SQ, then its CQ (TX first), then the device reset.
+    /// A failed command surrenders to the reset, which stops the device on its own.
+    unsafe fn teardown(&mut self) {
+        let pci = &*self.pci;
+        let pairs = [
+            (self.tx_sq.idx, SQ_DIR_TX, self.tx_cq.idx),
+            (self.rx_sq.idx, SQ_DIR_RX, self.rx_cq.idx),
+        ];
+        'queues: for (sq, dir, cq) in pairs {
+            // DESTROY_SQ: ena_admin_sq { sq_idx u16 @4, sq_identity u8 @6 (direction [7:5]) }.
+            let mut c = [0u8; 64];
+            c[2] = OP_DESTROY_SQ;
+            c[4..6].copy_from_slice(&sq.to_le_bytes());
+            c[6] = dir;
+            // DESTROY_CQ: cq_idx u16 @4.
+            let mut d = [0u8; 64];
+            d[2] = OP_DESTROY_CQ;
+            d[4..6].copy_from_slice(&cq.to_le_bytes());
+            for cmd in [&c, &d] {
+                if self.admin.submit(pci, cmd).is_err() {
+                    break 'queues;
+                }
+            }
+        }
+        let _ = reset(pci, self.caps);
+        // The readless MMIO response address (ena_com_mmio_reg_read_request_destroy).
+        reg_write32(pci, regs::MMIO_RESP_LO, 0);
+        reg_write32(pci, regs::MMIO_RESP_HI, 0);
+    }
+}
+
+// ---- ExitBootServices: stop DMA before the OS owns the memory ---------------------------
+
+/// Tear the device down at ExitBootServices, as Linux does on close + remove: destroy the IO
+/// queues, then reset the device. Its RX buffers are posted into boot-services memory the OS
+/// is about to reuse, and a frame arriving before Linux's ena probe would otherwise be DMA'd
+/// into it. Admin commands use the admin queue's pre-allocated DMA and Stall-based polling only
+/// (no allocation, as ExitBootServices requires). No logging: QUIET is set first.
+unsafe extern "efiapi" fn on_exit_boot_services(_e: Event, ctx: Option<NonNull<c_void>>) {
+    QUIET.store(true, Ordering::Relaxed);
+    if let Some(c) = ctx {
+        (*(c.as_ptr() as *mut Ena)).teardown();
+    }
+}
+
+/// Arm the ExitBootServices teardown for `ena`, which must stay at this address (the SNP
+/// device it lives in is leaked) for the life of boot services.
+pub unsafe fn arm_exit_boot_services(ena: *mut Ena) {
+    match boot::create_event(
+        EventType::SIGNAL_EXIT_BOOT_SERVICES,
+        Tpl::NOTIFY,
+        Some(on_exit_boot_services),
+        NonNull::new(ena.cast()),
+    ) {
+        Ok(_) => log!("ExitBootServices teardown armed"),
+        Err(e) => log!(
+            "ExitBootServices hook FAILED: {:?} (device left running)",
+            e.status()
+        ),
     }
 }
 
@@ -868,7 +942,8 @@ pub unsafe fn probe(pci: &PciIoProtocol) -> Result<Ena, Status> {
         mac,
         mtu,
         depth,
-        _admin: admin,
+        caps,
+        admin,
         rx_cq,
         rx_sq,
         tx_cq,
