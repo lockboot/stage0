@@ -35,6 +35,7 @@ _spec.loader.exec_module(gcp)
 PLATFORM_PCRS = gcp.PLATFORM_PCRS
 EV_EFI_PLATFORM_FIRMWARE_BLOB = 0x80000008
 NVME_NODE = (3, 0x17)               # messaging device path, NVMe namespace
+EBS_MODEL = "Amazon Elastic Block Store"  # the root volume's NVMe model (boot_nvme.model)
 BANKS = {"sha1": hashlib.sha1, "sha256": hashlib.sha256, "sha384": hashlib.sha384,
          "sha512": hashlib.sha512}
 
@@ -67,6 +68,12 @@ def nvme_boot_option(e: dict[str, Any]) -> dict[str, Any] | None:
     if not m:
         raise SystemExit(f"{name}: NVMe boot option with an unexpected description {desc!r}")
     model, serial, nsid = m[1], m[2], m[3]
+    # boot_nvme is the root EBS volume's identity. Another NVMe device's boot option (local
+    # instance store: "Amazon EC2 NVMe Instance Storage") has no source in the attestation, so
+    # templating it from boot_nvme would be wrong: refuse (lockboot/vaportpm#16).
+    if model != EBS_MODEL:
+        raise SystemExit(f"{name}: NVMe boot option for {model!r}, not the root EBS volume "
+                         f"({desc!r}): not reproducible from the attestation (lockboot/vaportpm#16)")
     head = var[:6].hex()
     tail = rest.hex()               # device path + optional data, fixed per instance type
     derive = {"concat": [

@@ -1,0 +1,169 @@
+{
+  "schema": "pcr-replay/v1",
+  "name": "ec2 x86_64 Nitro v4/v5/v6",
+  "about": "EC2 (Nitro) firmware, from reset to the separators in PCR0-2 (written by from-capture.py from captures/2026-12-15-c6i-large.log). PCR0 carries a firmware-memory digest that is pinned, not derived. PCR1's NVMe boot option names the root EBS volume, so it is derived from the attestation's boot_nvme: without one, PCR1 is not reproduced.",
+  "reset": [
+    0,
+    1,
+    2
+  ],
+  "unextended": [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+  ],
+  "events": [
+    {
+      "pcr": 0,
+      "by": "EC2 firmware",
+      "type": "EV_S_CRTM_VERSION",
+      "about": "firmware version string ''",
+      "derive": {
+        "utf16le": "",
+        "nul": true
+      },
+      "digests": {
+        "sha256": "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+        "sha384": "1dd6f7b457ad880d840d41c961283bab688e94e4b59359ea45686581e90feccea3c624b1226113f824f315eb60ae0a7c",
+        "sha512": "5ea71dc6d0b4f57bf39aadd07c208c35f06cd2bac5fde210397f70de11d439c62ec1cdf3183758865fd387fcea0bada2f6c37a4a17851dd1d78fefe6f204ee54"
+      }
+    },
+    {
+      "pcr": 0,
+      "by": "EC2 firmware",
+      "type": "EV_EFI_PLATFORM_FIRMWARE_BLOB",
+      "about": "firmware memory at 0xbdf35680, 16 bytes: not in the log, pinned",
+      "digests": {
+        "sha256": "62196c08db63a4bf9d015105f5ec1592f8deae09975296ba629fb428d47bce81",
+        "sha384": "bb632b1b65f4f9c6df67951e617fa3fdc6cec323c3b5135a07bcabc37896fdaff27fbeacf2d62d3d765d961c5bf8f8ed",
+        "sha512": "441f3140227797c26c7879213d62dc13e038bd88e8ee16642a440b594c945caaf4c17e9f6e1ff3002697d511c3bcb8ed0ba00df57a30d3318ad45432bf48b1d5"
+      }
+    },
+    {
+      "pcr": 1,
+      "by": "EC2 firmware",
+      "type": "EV_EFI_VARIABLE_BOOT",
+      "about": "BootOrder = Boot0000, Boot0001 (digest covers VariableData only)",
+      "derive": {
+        "hex": "00000100"
+      },
+      "digests": {
+        "sha256": "6b1e73a0094b7b812d3b9e22cffb4f8239319847522c4fa103753b6950020f93",
+        "sha384": "52b9a02de946b947364b57d8210c63113b9058996e2a3ba7cead54af11ae0873b085d1e52bc01e4febe57ca05ca1332b",
+        "sha512": "523bb85dadc2834175740990383658ebc9b3d8d4426c60957f501a4668e65b0f806402e1bfa63f9ac4c180b2f7ccdef624900fbdeb7e68e16adb49798301b168"
+      }
+    },
+    {
+      "pcr": 1,
+      "by": "EC2 firmware",
+      "type": "EV_EFI_VARIABLE_BOOT",
+      "about": "Boot0000 \"UiApp\" Fv(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331) (digest covers VariableData only)",
+      "derive": {
+        "hex": "090100002c0055006900410070007000000004071400c9bdb87cebf8344faaea3ee4af6516a10406140021aa2c4614760345836e8ab6f46623317fff0400"
+      },
+      "digests": {
+        "sha256": "3197be1e300fa1600d1884c3a4bd4a90a15405bfb546cf2e6cf6095f8c362a93",
+        "sha384": "23ada07f5261f12f34a0bd8e46760962d6b4d576a416f1fea1c64bc656b1d28eacf7047ae6e967c58fd2a98bfa74c298",
+        "sha512": "f9835b0e5b71f28305803af6a6c9df5b55406f0bb03bb13e6af731e13113c1fcde8c8c2404de71459197a774fbca7296f26da039b8da7aaf27579198dd999cb0"
+      }
+    },
+    {
+      "pcr": 1,
+      "by": "EC2 firmware",
+      "type": "EV_EFI_VARIABLE_BOOT",
+      "about": "Boot0001 \"UEFI <boot_nvme.model> <boot_nvme.serial> <boot_nvme.nsid>\" PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00), attributes 0x1 (digest covers VariableData only). EC2's serial is the root EBS volume ID, so this differs per instance and is derived from the attestation's boot_nvme. The capture's was \"UEFI Amazon Elastic Block Store vol0c8fc8e080a0ad8a6 1\".",
+      "derive": {
+        "concat": [
+          {
+            "hex": "010000002600"
+          },
+          {
+            "utf16le": "UEFI "
+          },
+          {
+            "attested": "boot_nvme.model",
+            "as": "utf16le"
+          },
+          {
+            "utf16le": " "
+          },
+          {
+            "attested": "boot_nvme.serial",
+            "as": "utf16le"
+          },
+          {
+            "utf16le": " "
+          },
+          {
+            "attested": "boot_nvme.nsid",
+            "as": "utf16le",
+            "nul": true
+          },
+          {
+            "hex": "02010c00d041030a00000000010106000004031710000100000000000000000000007fff04004eac0881119f594d850ee21a522c59b2"
+          }
+        ]
+      }
+    },
+    {
+      "pcr": 0,
+      "by": "EC2 firmware",
+      "type": "EV_SEPARATOR",
+      "about": "separator",
+      "derive": {
+        "hex": "00000000"
+      },
+      "digests": {
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+        "sha384": "394341b7182cd227c5c6b07ef8000cdfd86136c4292b8e576573ad7ed9ae41019f5818b4b971c9effc60e1ad9f1289f0",
+        "sha512": "ec2d57691d9b2d40182ac565032054b7d784ba96b18bcb5be0bb4e70e3fb041eff582c8af66ee50256539f2181d7f9e53627c0189da7e75a4d5ef10ea93b20b3"
+      }
+    },
+    {
+      "pcr": 1,
+      "by": "EC2 firmware",
+      "type": "EV_SEPARATOR",
+      "about": "separator",
+      "derive": {
+        "hex": "00000000"
+      },
+      "digests": {
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+        "sha384": "394341b7182cd227c5c6b07ef8000cdfd86136c4292b8e576573ad7ed9ae41019f5818b4b971c9effc60e1ad9f1289f0",
+        "sha512": "ec2d57691d9b2d40182ac565032054b7d784ba96b18bcb5be0bb4e70e3fb041eff582c8af66ee50256539f2181d7f9e53627c0189da7e75a4d5ef10ea93b20b3"
+      }
+    },
+    {
+      "pcr": 2,
+      "by": "EC2 firmware",
+      "type": "EV_SEPARATOR",
+      "about": "separator",
+      "derive": {
+        "hex": "00000000"
+      },
+      "digests": {
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+        "sha384": "394341b7182cd227c5c6b07ef8000cdfd86136c4292b8e576573ad7ed9ae41019f5818b4b971c9effc60e1ad9f1289f0",
+        "sha512": "ec2d57691d9b2d40182ac565032054b7d784ba96b18bcb5be0bb4e70e3fb041eff582c8af66ee50256539f2181d7f9e53627c0189da7e75a4d5ef10ea93b20b3"
+      }
+    }
+  ]
+}

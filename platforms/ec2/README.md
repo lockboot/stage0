@@ -1,22 +1,33 @@
 # EC2 platform measurements
 
-Golden PCR0-2 for EC2 (Nitro, NitroTPM): one platform replay file per instance configuration,
-generated from a probe capture by `from-capture.py` (so it can be regenerated from the evidence)
-and listed first in a chain:
+Golden PCR0-2 for EC2 (Nitro, NitroTPM): one platform replay file per group of instance types
+that measure the same, generated from a probe capture by `from-capture.py` (so it can be
+regenerated from the evidence) and listed first in a chain:
 
 ```
-pcr-replay.py platforms/ec2/ec2-c6i-large.replay.json stage0.replay.json \
+pcr-replay.py platforms/ec2/ec2-x86_64-nitro456.replay.json stage0.replay.json \
     stage1.replay.json --check <stage1's attestation, carrying boot_nvme>
 ```
 
-| File | PCR0 | PCR1 | Verified chains |
-|---|---|---|---|
-| `ec2-c6i-large.replay.json` | `737f767a` | per instance (root EBS volume) | full chain, 2026-12-15 (cloudtest `c8b418b52732`: both payload boots, PCR1 from the attestation's `boot_nvme`, on a different instance and volume than the probe's) |
+| File | Covers | PCR0 | PCR1 | Verified |
+|---|---|---|---|---|
+| `ec2-x86_64-nitro456.replay.json` | x86_64 Nitro v4+ (NitroTPM attestation starts at v4) **without local NVMe instance store** | `737f767a` | per instance (root EBS volume) | c6i.large (v4) and c8i.large (v6): identical PCR0-2 measurements; full chain on c6i.large, 2026-12-15 (cloudtest `c8b418b52732`) and 2026-12-18 over HTTPS (`c3041f8038c0`) |
 
 The file re-derives every PCR0-2 event from its logged bytes except the firmware blob in PCR0,
 which is pinned, and the NVMe boot option in PCR1, which is derived from the attestation's
-`boot_nvme` (below). Not covered: other instance types (the NVMe device path, and possibly the
-firmware blob, may differ; unprobed), and Graviton (below).
+`boot_nvme` (below). It is generated from the c6i capture; the c8i capture generates the same
+measurements (only descriptive text, the volume ID and the blob's logged address, differs).
+
+Not covered:
+
+- **Types with local NVMe instance store** (the `d` variants, i4i, i7i, i7ie, ...; per AWS the
+  only x86_64 Nitro v5 families, I7ie and P5en, have it). The firmware adds a boot option per
+  local disk, with that disk's per-instance serial, and the attestation only carries the root
+  volume's identity, so PCR1 is not reproducible (lockboot/vaportpm#16). i7ie.large (v5): PCR0
+  and PCR2 match this file; PCR1 has the extra boot option. `from-capture.py` refuses such a
+  capture rather than templating it wrongly.
+- **AMD** (c6a, c7a, c8a): unprobed. c8a is not offered in ap-southeast-1.
+- **Graviton** (below).
 
 ## Capture (`captures/`)
 
@@ -28,7 +39,13 @@ Region ap-southeast-1, spot, private AMI registered by stage0's `tools/publish/e
 
 | Capture | Instance | stage0 BUILD_ID | PCR0 sha256 | PCR1 sha256 | PCR2 sha256 | Events |
 |---|---|---|---|---|---|---|
-| `2026-12-15-c6i-large.log` | c6i.large | stage0-c74345323580 | `737f767a` | `4d01fc2b` (that instance's volume) | `3d458cfe` | 22 |
+| `2026-12-15-c6i-large.log` | c6i.large (v4) | stage0-c74345323580 | `737f767a` | `4d01fc2b` (that instance's volume) | `3d458cfe` | 22 |
+| `2026-12-18-c8i-large.log` | c8i.large (v6) | stage0 with `ena.efi` LLQ TX, `console-probe` build | `737f767a` | per volume | `3d458cfe` | 22 |
+| `2026-12-18-i7ie-large.log` | i7ie.large (v5, local NVMe) | as c8i | `737f767a` | per volume, plus the instance-store boot option | `3d458cfe` | 23 |
+
+The 2026-12-18 captures start ~30 s into the boot: EC2's serial console attaches 7-11 s after
+launch, so a stage0 that prints only in its first seconds shows nothing; the `console-probe`
+build holds 30 s after its report so everything after lands in the capture.
 
 ## What PCR0-2 contain
 
