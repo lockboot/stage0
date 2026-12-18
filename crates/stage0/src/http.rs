@@ -1,37 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal HTTP/1.1 client for stage0, built directly on the raw `EFI_TCP4`
-//! transport ([`crate::tcp4`]) plus `EFI_DNS4` resolution ([`crate::dns4`]), not
-//! `EFI_HTTP`/HttpDxe. HttpDxe is avoided for two reasons: it does not drain a
-//! multi-segment response body (see `tcp4.rs`), and as the optional HTTP-Boot
-//! driver it is the network protocol least likely to be present on a given
-//! firmware (e.g. Azure's). It also layers on TCP4/DNS4, so depending on those
-//! directly is the more portable subset. TLS is intentionally not handled: stage0
-//! admits payloads by pinned sha256 / ed25519, so transport security is not
-//! load-bearing. Network bring-up (drivers + DHCP) lives in [`crate::net`].
+//! HTTP for stage0: the shared `lockboot-http` client (HTTP/1.1, TLS 1.3 for `https://`, the
+//! same code stage1 runs) over `EFI_DNS4` resolution ([`crate::dns4`]) and the raw `EFI_TCP4`
+//! transport ([`crate::tcp4`]), not `EFI_HTTP`/HttpDxe. HttpDxe is avoided for two reasons: it
+//! does not drain a multi-segment response body (see `tcp4.rs`), and as the optional HTTP-Boot
+//! driver it is the network protocol least likely to be present on a given firmware (e.g.
+//! Azure's). It also layers on TCP4/DNS4, so depending on those directly is the more portable
+//! subset. Certificate validity is checked against the UEFI clock; TLS randomness comes from the
+//! TPM (`rng.rs`). Transport security is not load-bearing: stage0 admits payloads by pinned
+//! sha256 / ed25519, whatever served them. Network bring-up (drivers + DHCP) lives in
+//! [`crate::net`].
 
-use alloc::string::String;
+use alloc::format;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::time::Duration;
 
+use lockboot_http::{Client, Connector, Error, Stream, TimeProvider, UnixTime};
 use uefi::Status;
 
-use crate::tcp4;
+use crate::tcp4::Conn;
 
-/// HTTP request method. Only GET/PUT are used (the IMDSv2 token fetch is a PUT).
-#[derive(Clone, Copy, Debug)]
-pub enum HttpMethod {
-    Get,
-    Put,
-}
-
-impl HttpMethod {
-    fn as_str(self) -> &'static str {
-        match self {
-            HttpMethod::Get => "GET",
-            HttpMethod::Put => "PUT",
-        }
-    }
-}
+pub use lockboot_http::Method as HttpMethod;
 
 /// `true` for a 2xx status code.
 #[must_use]
@@ -39,96 +29,100 @@ pub fn is_ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
-/// Perform one HTTP/1.1 request over TCP4 and return `(status, body)`. A hostname
-/// is resolved via `EFI_DNS4`; an IPv4 literal connects directly. The request asks
-/// for `Connection: close`, so the body is delimited by the peer closing. A `Host`
-/// header in `headers` overrides the URL-derived one (used for GCP metadata).
+/// Wall-clock time from the UEFI runtime clock (`GetTime`), for certificate validity.
+#[derive(Debug)]
+struct UefiClock;
+
+impl TimeProvider for UefiClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        let t = uefi::runtime::get_time().ok()?;
+        let days = days_from_civil(i64::from(t.year()), t.month().into(), t.day().into());
+        let mut secs = days * 86_400
+            + i64::from(t.hour()) * 3600
+            + i64::from(t.minute()) * 60
+            + i64::from(t.second());
+        // UEFI: Localtime = UTC - TimeZone (minutes), so UTC = Localtime + TimeZone. An
+        // unspecified zone is taken as UTC (what cloud firmware reports).
+        if let Some(tz) = t.time_zone() {
+            secs += i64::from(tz) * 60;
+        }
+        let secs = u64::try_from(secs).ok()?;
+        Some(UnixTime::since_unix_epoch(Duration::from_secs(secs)))
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn transport(s: Status) -> Error {
+    Error::Transport(format!("{s:?}"))
+}
+
+impl Stream for Conn {
+    fn send(&mut self, data: &[u8]) -> Result<(), Error> {
+        Conn::send(self, data).map_err(transport)
+    }
+    fn recv(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        Conn::recv(self).map_err(transport)
+    }
+}
+
+/// Connects over EFI_TCP4: an IPv4 literal directly, a name via EFI_DNS4.
+struct Tcp4Connector;
+
+impl Connector for Tcp4Connector {
+    type Stream = Conn;
+    fn connect(&mut self, host: &str, port: u16) -> Result<Conn, Error> {
+        let ip = match parse_ipv4(host) {
+            Some(ip) => ip,
+            None => crate::dns4::resolve(host).map_err(transport)?,
+        };
+        Conn::open(ip, port).map_err(transport)
+    }
+}
+
+fn client() -> Result<Client, Status> {
+    Client::new("stage0", Arc::new(UefiClock)).map_err(|e| fail(&e))
+}
+
+/// Log `e` and map it to the Status stage0's callers see.
+fn fail(e: &Error) -> Status {
+    crate::slog!("stage0:   {e}");
+    match e {
+        Error::Url(_) => Status::INVALID_PARAMETER,
+        Error::Status(_) | Error::Redirects => Status::ABORTED,
+        _ => Status::PROTOCOL_ERROR,
+    }
+}
+
+/// One request (no redirects): `(status, body)`, whatever the status. A `Host` header in
+/// `headers` overrides the URL-derived one. Used for the metadata services.
 pub fn fetch(
     method: HttpMethod,
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>), Status> {
-    let (host, port, path) = parse_http_url(url).ok_or_else(|| {
-        crate::slog!("stage0:   unsupported URL (need http://host[:port]/path): {url}");
-        Status::INVALID_PARAMETER
-    })?;
-
-    let ip = match parse_ipv4(host) {
-        Some(ip) => ip,
-        None => crate::dns4::resolve(host)?,
-    };
-
-    let mut req = String::new();
-    req.push_str(method.as_str());
-    req.push(' ');
-    req.push_str(path);
-    req.push_str(" HTTP/1.1\r\n");
-    // Caller's Host wins (servers reject requests without one); else derive it.
-    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
-        req.push_str("Host: ");
-        req.push_str(host);
-        req.push_str("\r\n");
-    }
-    for (name, value) in headers {
-        req.push_str(name);
-        req.push_str(": ");
-        req.push_str(value);
-        req.push_str("\r\n");
-    }
-    req.push_str("Connection: close\r\nUser-Agent: stage0\r\n\r\n");
-    crate::sdbg!("stage0:   HTTP {} {url}", method.as_str());
-
-    let mut raw = tcp4::exchange(ip, port, req.as_bytes())?;
-
-    let sep = find_subslice(&raw, b"\r\n\r\n").ok_or_else(|| {
-        crate::slog!("stage0:   response had no header terminator");
-        Status::PROTOCOL_ERROR
-    })?;
-    let status = parse_status_code(&raw[..sep]).ok_or_else(|| {
-        crate::slog!("stage0:   could not parse HTTP status line");
-        Status::PROTOCOL_ERROR
-    })?;
-    // Hand back the body by reusing `raw`'s allocation (drop the headers in place)
-    // instead of copying the whole payload into a fresh Vec.
-    let body = raw.split_off(sep + 4);
-    crate::sdbg!("stage0:     response {status}, {} body bytes", body.len());
-    Ok((status, body))
+    crate::sdbg!("stage0:   HTTP {method:?} {url}");
+    let resp = client()?
+        .request(&mut Tcp4Connector, method, url, headers)
+        .map_err(|e| fail(&e))?;
+    Ok((resp.status, resp.body))
 }
 
-/// GET `url`, require a 2xx status, and return the body. Used for the payload.
+/// GET `url`, following redirects, and return a 2xx body. Every admitted fetch (payload,
+/// signature, args, manifest): admission is by pin or signature over the bytes, so which host
+/// ends up serving them is not trusted.
 pub fn download(url: &str) -> Result<Vec<u8>, Status> {
-    let (status, body) = fetch(HttpMethod::Get, url, &[])?;
-    if !is_ok(status) {
-        crate::slog!("stage0:   download got non-2xx status {status}");
-        return Err(Status::ABORTED);
-    }
-    Ok(body)
-}
-
-/// Parse the numeric status from an `HTTP/1.x NNN Reason` status line (the first
-/// line of `head`).
-fn parse_status_code(head: &[u8]) -> Option<u16> {
-    let line = head.split(|&b| b == b'\n').next()?;
-    let line = core::str::from_utf8(line).ok()?;
-    line.split_whitespace().nth(1)?.parse::<u16>().ok()
-}
-
-/// Parse `http://<host>[:port]/<path>` → (host, port, path). The host may be an
-/// IPv4 literal or a name (resolved by the caller via EFI_DNS4).
-fn parse_http_url(url: &str) -> Option<(&str, u16, &str)> {
-    let rest = url.strip_prefix("http://")?;
-    let slash = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..slash];
-    let path = if slash < rest.len() {
-        &rest[slash..]
-    } else {
-        "/"
-    };
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (authority, 80),
-    };
-    Some((host, port, path))
+    crate::sdbg!("stage0:   GET {url}");
+    client()?.get(&mut Tcp4Connector, url).map_err(|e| fail(&e))
 }
 
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
@@ -141,8 +135,4 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
         return None;
     }
     Some(octets)
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }

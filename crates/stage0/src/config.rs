@@ -156,11 +156,11 @@ impl Stage1Config {
     }
 }
 
-// http:// only: stage0's TCP4 client speaks plain HTTP, TLS is not used (integrity comes from the
-// pin/signature, not the transport). Rejecting https:// turns an unfetchable URL into a clear
-// config-time error rather than a late download failure.
+// http:// or https:// (TLS 1.3, tls.rs). Integrity comes from the pin/signature, not the
+// transport. Any other scheme is a config-time error rather than a late download failure.
 fn ok_url(s: &str) -> bool {
-    s.starts_with("http://") && s.chars().all(|c| c.is_ascii_graphic())
+    (s.starts_with("http://") || s.starts_with("https://"))
+        && s.chars().all(|c| c.is_ascii_graphic())
 }
 fn ok_list(l: &UrlList) -> bool {
     !l.0.is_empty() && l.0.iter().all(|s| ok_url(s))
@@ -180,16 +180,18 @@ impl Payload {
     /// Validate the URL(s) + the (single) verification field, returning the selected [`Admit`] mode.
     pub fn admission(&self) -> Result<Admit, &'static str> {
         if !ok_list(&self.url) {
-            return Err("url must be a non-empty http:// URL (or list of them), printable ASCII (TLS unsupported)");
+            return Err(
+                "url must be a non-empty http(s):// URL (or list of them), printable ASCII",
+            );
         }
         if self.sig_url.as_ref().is_some_and(|l| !ok_list(l)) {
-            return Err("sig_url must be http:// URL(s), printable ASCII");
+            return Err("sig_url must be http(s):// URL(s), printable ASCII");
         }
         if self.args_url.as_ref().is_some_and(|l| !ok_list(l)) {
-            return Err("args_url must be http:// URL(s), printable ASCII");
+            return Err("args_url must be http(s):// URL(s), printable ASCII");
         }
         if self.args_sig_url.as_ref().is_some_and(|l| !ok_list(l)) {
-            return Err("args_sig_url must be http:// URL(s), printable ASCII");
+            return Err("args_sig_url must be http(s):// URL(s), printable ASCII");
         }
         if self.args_sig_url.is_some() && self.args_url.is_none() {
             return Err("args_sig_url requires args_url");
@@ -220,13 +222,15 @@ impl Payload {
 }
 
 impl ManifestRef {
-    /// Validate the manifest pointer (http-only).
+    /// Validate the manifest pointer.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !ok_list(&self.url) {
-            return Err("manifest url must be a non-empty http:// URL (or list), printable ASCII");
+            return Err(
+                "manifest url must be a non-empty http(s):// URL (or list), printable ASCII",
+            );
         }
         if self.sig_url.as_ref().is_some_and(|l| !ok_list(l)) {
-            return Err("manifest sig_url must be http:// URL(s), printable ASCII");
+            return Err("manifest sig_url must be http(s):// URL(s), printable ASCII");
         }
         if self.sha256.as_ref().is_some_and(|h| !ok_sha256(h)) {
             return Err("manifest sha256 must be exactly 64 hex characters");

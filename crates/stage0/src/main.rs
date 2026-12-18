@@ -28,6 +28,7 @@ mod http;
 mod lapic_tick;
 mod metadata;
 mod net;
+mod rng;
 mod secauth;
 mod sig;
 mod tcg2;
