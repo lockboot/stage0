@@ -28,26 +28,24 @@ uefi-raw = "0.11"
 # if the rev ever drifts to a commit whose crate version isn't 0.3.0). Tag not GPG-signed yet.
 vaportpm-attest = { git = "https://github.com/lockboot/vaportpm", rev = "7041f461eb33bc15ad914466042b7befe358d119", version = "=0.3.0", default-features = false }
 
-# no_std JSON + hashing for the metadata doc and payload integrity check.
-serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+# no_std JSON (the _stage1 pre-check) + hashing for the payload integrity check.
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+# Azure returns user-data base64-encoded.
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-
-# ed25519 signature verification for "signed mode" payloads. no_std, verify-only
-# (no `random`/`std`): the release public key is pinned in the metadata doc and
-# the detached .sig is fetched alongside the payload.
-ed25519-compact = { version = "2", default-features = false }
 
 # Error type at the TpmTransport boundary (vaportpm-attest uses anyhow::Result).
 anyhow = { version = "1.0", default-features = false }
 
-# HTTP/1.1 + TLS 1.3 (http.rs): the shared lockboot-http client from lockboot/common, the same
-# code stage1 runs (rustls no_std unbuffered client, RustCrypto provider, webpki-roots, TLS 1.3
-# only). Pinned to an immutable SHA + a `version` guard, like vaportpm (lockboot/common#1's head
-# until common is tagged; then its release commit).
-lockboot-http = { git = "https://github.com/lockboot/common", rev = "aee4f3408bd4138cfbd60941f748c9aafeb10766", version = "=0.1.0" }
+# The shared crates from lockboot/common, all at one commit; stage1 runs the same code. The HTTP/1.1
+# + TLS 1.3 client (http.rs; rustls no_std unbuffered client, RustCrypto provider, webpki-roots, TLS
+# 1.3 only), the _stage1 user-data types and signed-manifest resolver, and the domain-separated
+# ed25519 signatures. Pinned to an immutable SHA + a `version` guard, like vaportpm. The boot tests
+# build lockboot-cli from this rev too (Makefile).
+lockboot-http = { git = "https://github.com/lockboot/common", rev = "6fa39b5878a38fa6a28c4d95925678f7791ce5ee", version = "=0.1.0" }
+lockboot-metadata = { git = "https://github.com/lockboot/common", rev = "6fa39b5878a38fa6a28c4d95925678f7791ce5ee", version = "=0.1.0" }
+lockboot-sign = { git = "https://github.com/lockboot/common", rev = "6fa39b5878a38fa6a28c4d95925678f7791ce5ee", version = "=0.1.0" }
 # lockboot-http's crypto provider draws randomness via getrandom 0.2, which has no UEFI backend;
 # rng.rs registers one (TPM2_GetRandom over EFI_TCG2). Same major version as lockboot-http's.
 getrandom = { version = "0.2", default-features = false, features = ["custom"] }

@@ -6,7 +6,7 @@
 //! user-data document from the cloud metadata service, downloads a UEFI payload
 //! over raw `EFI_TCP4` (see `tcp4.rs`), admits it via one of two policies (a
 //! pinned SHA-256, or an ed25519 signature against a pinned release key, see
-//! `sig.rs`), measures it into the TPM via `EFI_TCG2_PROTOCOL` (PCR 14 =
+//! `lockboot-sign`), measures it into the TPM via `EFI_TCG2_PROTOCOL` (PCR 14 =
 //! SHA-256 of the loaded binary), then chain-loads it.
 //!
 //! The payload is loaded through a temporary security-arch override (`secauth.rs`)
@@ -20,7 +20,6 @@
 
 extern crate alloc;
 
-mod config;
 #[cfg(feature = "console-probe")]
 mod console_probe;
 mod dns4;
@@ -32,7 +31,6 @@ mod metadata;
 mod net;
 mod rng;
 mod secauth;
-mod sig;
 mod tcg2;
 mod tcp4;
 mod timing;
@@ -40,7 +38,10 @@ mod udp4;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use config::{Admit, ArchConfig, Entry, ManifestRef, UrlList};
+use lockboot_metadata::{
+    resolve, substitute, Admit, Arch, Error, Fetch, Stage, StageConfig, UrlList,
+};
+use lockboot_sign::{verify, verify_digest, Domain};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uefi::boot;
@@ -208,11 +209,6 @@ fn measure(tpm: &mut vaportpm_attest::Tpm, pcr: u8, data: &[u8]) -> Result<(), S
     })
 }
 
-/// Replace `{sha256}` in each URL with the payload's hex digest (content-addressing).
-fn substitute(urls: &[String], hash: &str) -> Vec<String> {
-    urls.iter().map(|u| u.replace("{sha256}", hash)).collect()
-}
-
 /// Download the first URL that responds (fallback across mirrors).
 fn download_first(urls: &[String]) -> Result<Vec<u8>, Status> {
     let mut last = Status::NOT_FOUND;
@@ -228,154 +224,52 @@ fn download_first(urls: &[String]) -> Result<Vec<u8>, Status> {
     Err(last)
 }
 
-/// Resolve `_stage1.<arch>` to a concrete payload and admit it. The entry is a discriminated union:
-/// a `payload` is admitted directly (sha256 pin or ed25519-signed); a `manifest` is fetched, verified
-/// against its pinned key, deep-merged into the doc, and the merged entry re-evaluated — a loop that
-/// follows a chain of signed manifests (per-hop key delegation) until it reaches a payload. A repeated
-/// (url,hash) is a cycle and fails closed. stage0 forwards no document (the UKI re-fetches its own
-/// metadata), so the merged doc drives only re-evaluation. Returns the admitted binary, its digest,
-/// and the load options (signed args, else inline `args` joined by spaces).
+/// The resolver's network and log.
+struct Net;
+
+impl Fetch for Net {
+    type Error = Status;
+    fn fetch(&mut self, url: &str) -> Result<Vec<u8>, Status> {
+        http::download(url)
+    }
+    fn log(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::slog!("stage0: {msg}");
+    }
+}
+
+/// Resolve `_stage1.<arch>` to a concrete payload (following signed manifests, see
+/// lockboot-metadata) and admit it. stage0 forwards no document (the UKI re-fetches its own
+/// metadata), so the merged one is dropped. Returns the admitted binary, its digest, and the load
+/// options (signed args, else inline `args` joined by spaces).
 fn resolve_payload(json: &[u8]) -> Admitted {
-    // Validate the document up front (clear error) + confirm this arch is present, then drive
-    // resolution off a Value so a signed manifest fragment can be deep-merged and re-evaluated.
-    let ud = config::parse(json).map_err(|m| {
-        crate::slog!("stage0: config error: {m}");
-        Status::INVALID_PARAMETER
+    // A malformed `_stage1` fails here whichever architecture's entry is wrong; the resolver reads
+    // only its own.
+    let doc: Value = serde_json::from_slice(json).unwrap_or_default();
+    if let Err(e) = serde_json::from_value::<StageConfig>(doc[Stage::Stage1.key()].clone()) {
+        crate::slog!("stage0: config error: invalid JSON or _stage1: {e}");
+        return Err(Status::INVALID_PARAMETER);
+    }
+    let arch = Arch::current().ok_or(Status::UNSUPPORTED)?;
+    let r = resolve(json, Stage::Stage1, arch, &mut Net).map_err(|e| {
+        crate::slog!("stage0: _stage1: {e}");
+        match e {
+            Error::NoEntry => Status::UNSUPPORTED,
+            Error::Fetch(status) => status,
+            Error::Pin { .. } | Error::Signature(_) | Error::Cycle { .. } => {
+                Status::SECURITY_VIOLATION
+            }
+            _ => Status::INVALID_PARAMETER,
+        }
     })?;
-    ud.stage1.for_this_arch().ok_or_else(|| {
-        crate::slog!("stage0: no _stage1 config for this architecture");
-        Status::UNSUPPORTED
-    })?;
-    let arch = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x86_64"
-    };
-    let mut doc: Value = serde_json::from_slice(json).map_err(|_| Status::INVALID_PARAMETER)?;
-    let mut history: Vec<ManifestRef> = Vec::new();
-
-    loop {
-        let entry_val = doc
-            .get("_stage1")
-            .and_then(|s| s.get(arch))
-            .ok_or_else(|| {
-                crate::slog!("stage0: no _stage1 config for this architecture");
-                Status::UNSUPPORTED
-            })?;
-        let ac: ArchConfig = serde_json::from_value(entry_val.clone()).map_err(|_| {
-            crate::slog!("stage0: invalid _stage1 entry");
-            Status::INVALID_PARAMETER
-        })?;
-
-        match ac.entry {
-            Entry::Payload(p) => {
-                let mode = p.admission().map_err(|m| {
-                    crate::slog!("stage0: invalid _stage1 payload: {m}");
-                    Status::INVALID_PARAMETER
-                })?;
-                let (binary, digest, signed_args) = admit_payload(&p.url.0, &mode)?;
-                let opts = signed_args.or_else(|| {
-                    p.args
-                        .as_deref()
-                        .filter(|a| !a.is_empty())
-                        .map(|a| a.join(" "))
-                });
-                return Ok((binary, digest, opts));
-            }
-            Entry::Manifest(m) => {
-                m.validate().map_err(|e| {
-                    crate::slog!("stage0: invalid _stage1 manifest: {e}");
-                    Status::INVALID_PARAMETER
-                })?;
-                let (murl, bytes, hash) = fetch_manifest(&m)?;
-                if history.iter().any(|r| {
-                    r.sha256.as_deref() == Some(hash.as_str()) && r.url.0 == [murl.clone()]
-                }) {
-                    crate::slog!("stage0: manifest resolution cycle at {murl}");
-                    return Err(Status::SECURITY_VIOLATION);
-                }
-                history.push(ManifestRef {
-                    url: UrlList(alloc::vec![murl]),
-                    ed25519: m.ed25519.clone(),
-                    sig_url: m.sig_url.clone(),
-                    sha256: Some(hash),
-                });
-                // Consume the pointer, then deep-merge the manifest fragment (manifest wins). The
-                // merged entry re-populates with a `payload` (stop) or a fresh `manifest` (delegate).
-                if let Some(e) = doc
-                    .get_mut("_stage1")
-                    .and_then(|s| s.get_mut(arch))
-                    .and_then(Value::as_object_mut)
-                {
-                    e.remove("manifest");
-                }
-                let manifest_doc: Value = serde_json::from_slice(&bytes).map_err(|_| {
-                    crate::slog!("stage0: manifest is not valid JSON");
-                    Status::INVALID_PARAMETER
-                })?;
-                deep_merge(&mut doc, &manifest_doc);
-            }
-        }
-    }
-}
-
-/// Fetch a signed manifest (mirror fallback) and verify its detached signature against the pinned
-/// key. Returns the serving URL, the verified bytes, and their hex sha256.
-fn fetch_manifest(m: &ManifestRef) -> Result<(String, Vec<u8>, String), Status> {
-    let mut last = Status::NOT_FOUND;
-    for url in &m.url.0 {
-        match try_fetch_manifest(m, url) {
-            Ok((bytes, hash)) => return Ok((url.clone(), bytes, hash)),
-            Err(s) => {
-                crate::slog!("stage0: manifest rejected: {url} ({s:?})");
-                last = s;
-            }
-        }
-    }
-    Err(last)
-}
-
-fn try_fetch_manifest(m: &ManifestRef, url: &str) -> Result<(Vec<u8>, String), Status> {
-    let bytes = http::download(url)?;
-    let hash = hex::encode(sha256(&bytes));
-    if let Some(pin) = &m.sha256 {
-        if !pin.eq_ignore_ascii_case(&hash) {
-            crate::slog!("stage0: manifest sha256 mismatch: expected {pin}, got {hash}");
-            return Err(Status::SECURITY_VIOLATION);
-        }
-    }
-    let sig_urls = match &m.sig_url {
-        Some(u) => substitute(&u.0, &hash),
-        None => alloc::vec![alloc::format!("{url}.sig")],
-    };
-    let signature = download_first(&sig_urls)?;
-    sig::verify(&m.ed25519, sig::Domain::Manifest, &bytes, &signature).map_err(|e| {
-        crate::slog!("stage0: manifest verification failed: {e}");
-        Status::SECURITY_VIOLATION
-    })?;
-    crate::slog!(
-        "stage0: manifest verified: sha256:{hash} (ed25519 key:{})",
-        m.ed25519
-    );
-    Ok((bytes, hash))
-}
-
-/// Recursively merge `overlay` into `base`: two objects merge key-by-key (recursing on shared keys);
-/// anything else takes `overlay`. `overlay` (the signed manifest) wins on every conflict.
-fn deep_merge(base: &mut Value, overlay: &Value) {
-    match (base, overlay) {
-        (Value::Object(b), Value::Object(o)) => {
-            for (k, v) in o {
-                match b.get_mut(k) {
-                    Some(existing) => deep_merge(existing, v),
-                    None => {
-                        b.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        (b, o) => *b = o.clone(),
-    }
+    let (binary, digest, signed_args) = admit_payload(&r.payload.url.0, &r.admit)?;
+    let opts = signed_args.or_else(|| {
+        r.payload
+            .args
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| a.join(" "))
+    });
+    Ok((binary, digest, opts))
 }
 
 /// Try each payload URL until one downloads and admits (content is pinned, so any mirror
@@ -420,22 +314,17 @@ fn admit_from(url: &str, mode: &Admit) -> Admitted {
             // Detached signature: the `sig_url` templates with `{sha256}` replaced by the
             // payload digest (content-addressable), else `<url>.sig` (co-located per mirror).
             let sig_urls = match sig_url {
-                Some(u) => substitute(&u.0, &hash),
+                Some(u) => substitute(u, &hash),
                 None => alloc::vec![alloc::format!("{url}.sig")],
             };
             let signature = download_first(&sig_urls)?;
-            sig::verify(pubkey, sig::Domain::Uki, &binary, &signature).map_err(|m| {
+            verify_digest(pubkey, Domain::Stage1Uki, &digest, &signature).map_err(|m| {
                 crate::slog!("stage0: ed25519 verification failed: {m}");
                 Status::SECURITY_VIOLATION
             })?;
             crate::slog!("stage0: verified: sha256:{hash} (ed25519 key:{pubkey})");
             if let Some(au) = args_url {
-                signed_args = Some(fetch_signed_args(
-                    &au.0,
-                    args_sig_url.as_ref(),
-                    pubkey,
-                    &hash,
-                )?);
+                signed_args = Some(fetch_signed_args(au, args_sig_url.as_ref(), pubkey, &hash)?);
             }
         }
     }
@@ -447,14 +336,14 @@ fn admit_from(url: &str, mode: &Admit) -> Admitted {
 /// The detached signature (from `args_sig_url`, else `<args_url>.sig`) must verify against
 /// the release `pubkey`; the verified bytes are returned verbatim (trimmed) as load options.
 fn fetch_signed_args(
-    args_urls: &[String],
+    args_url: &UrlList,
     args_sig_url: Option<&UrlList>,
     pubkey: &str,
     payload_hash: &str,
 ) -> Result<String, Status> {
-    let args_urls = substitute(args_urls, payload_hash);
+    let args_urls = substitute(args_url, payload_hash);
     let sig_urls = match args_sig_url {
-        Some(u) => substitute(&u.0, payload_hash),
+        Some(u) => substitute(u, payload_hash),
         None => args_urls
             .iter()
             .map(|u| alloc::format!("{u}.sig"))
@@ -462,7 +351,7 @@ fn fetch_signed_args(
     };
     let args = download_first(&args_urls)?;
     let sig = download_first(&sig_urls)?;
-    sig::verify(pubkey, sig::Domain::Args, &args, &sig).map_err(|m| {
+    verify(pubkey, Domain::Stage1Args, &args, &sig).map_err(|m| {
         crate::slog!("stage0: signed args verification failed: {m}");
         Status::SECURITY_VIOLATION
     })?;

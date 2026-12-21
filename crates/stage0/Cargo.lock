@@ -428,12 +428,33 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lockboot-http"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=aee4f3408bd4138cfbd60941f748c9aafeb10766#aee4f3408bd4138cfbd60941f748c9aafeb10766"
+source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
 dependencies = [
  "getrandom",
  "rustls",
  "rustls-rustcrypto",
  "webpki-roots",
+]
+
+[[package]]
+name = "lockboot-metadata"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+dependencies = [
+ "base64",
+ "lockboot-sign",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lockboot-sign"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+dependencies = [
+ "base64",
+ "ed25519-compact",
+ "sha2",
 ]
 
 [[package]]
@@ -930,11 +951,11 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
- "ed25519-compact",
  "getrandom",
  "hex",
  "lockboot-http",
- "serde",
+ "lockboot-metadata",
+ "lockboot-sign",
  "serde_json",
  "sha2",
  "uefi",
