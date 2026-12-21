@@ -65,6 +65,7 @@ Options:
                            instead of a single payload (e.g. UKI + stage2).
   --forward <port>         Forward a host TCP port to the guest (10.0.2.10).
                            Repeatable (e.g. --forward 8402 --forward 9090).
+  --memory <size>          Guest RAM, in QEMU -m syntax (default: 512M).
   --timeout <seconds>      Kill QEMU if the guest has not powered off by then, and
                            exit 124 (default: 0 = no limit). For unattended runs.
   --trace                  Capture guest TCP on tap0 to a pcap (see --trace-file).
@@ -89,6 +90,7 @@ TRACE=0
 TRACE_FILE=""
 FORWARD_PORTS=()
 TIMEOUT=0
+MEMORY=512M
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -104,6 +106,7 @@ while [ $# -gt 0 ]; do
         --trace-file) TRACE_FILE="$2"; shift 2 ;;
         --forward)    FORWARD_PORTS+=("$2"); shift 2 ;;
         --timeout)    TIMEOUT="$2"; shift 2 ;;
+        --memory)     MEMORY="$2"; shift 2 ;;
         -h|--help)    usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
@@ -373,7 +376,7 @@ QEMU_RC=0
     ${QEMU_EXTRA} \
     ${QEMU_MACHINE} \
     ${PFLASH_SECURE} \
-    -smp cores=2,threads=1 -m 512 \
+    -smp cores=2,threads=1 -m "${MEMORY}" \
     -object rng-random,filename=/dev/urandom,id=rng0 \
     -device virtio-rng-pci,rng=rng0 \
     -chardev "socket,id=chrtpm,path=${TMP}/swtpm-sock" \
