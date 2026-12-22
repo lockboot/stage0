@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Minimal `EFI_PCI_IO_PROTOCOL` binding. uefi/uefi-raw don't expose it, so we
-//! hand-roll the vtable. Only the members the ENA driver uses are given real
+//! hand-roll the vtable. Only the members the NIC drivers (ena, gvnic) use are given real
 //! signatures; the unused slots are kept as pointer-sized placeholders so the
 //! struct layout (a firmware-provided vtable indexed by offset) stays correct.
-
-// Map/attribute helpers are wired for the device layer that lands next.
-#![allow(dead_code)]
 
 use core::ffi::c_void;
 
@@ -94,6 +91,15 @@ type FreeBufferFn = unsafe extern "efiapi" fn(
     host_address: *mut c_void,
 ) -> Status;
 
+/// `GetBarAttributes(This, BarIndex, Supports, Resources)`: `*Resources` is a pool buffer of ACPI
+/// address-space descriptors (end tag 0x79) that the caller frees.
+pub type GetBarAttributesFn = unsafe extern "efiapi" fn(
+    this: *const PciIoProtocol,
+    bar_index: u8,
+    supports: *mut u64,
+    resources: *mut *mut c_void,
+) -> Status;
+
 type AttributesFn = unsafe extern "efiapi" fn(
     this: *const PciIoProtocol,
     operation: PciAttrOp,
@@ -130,7 +136,7 @@ pub struct PciIoProtocol {
     flush: usize,
     get_location: usize,
     pub attributes: AttributesFn,
-    get_bar_attributes: usize,
+    pub get_bar_attributes: GetBarAttributesFn,
     set_bar_attributes: usize,
     pub rom_size: u64,
     pub rom_image: *mut c_void,

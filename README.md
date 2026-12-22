@@ -56,8 +56,8 @@ Signatures are **domain-separated**: every ed25519 signature is over a fixed 64-
 for the payload, `lockboot.v1.stage1.args` for signed LoadOptions, `lockboot.v1.stage1.manifest` for a
 manifest. A signature minted for one role is structurally invalid in another, so a signed-args blob can
 never be replayed as a payload signature, nor a `_stage1` manifest as anything else. stage0 admits only
-these three `stage1.*` roles; the signer is `crates/stage0-sign` in this repo, whose framing is pinned
-byte-for-byte to stage1's `deploy` by a shared golden known-answer test.
+these three `stage1.*` roles. The signer is `lockboot-cli`, and it and stage0 share one implementation,
+`lockboot-sign`, both in [lockboot/common](https://github.com/lockboot/common).
 
 The payload must be a UEFI PE. However the firmware `db` feels about it, stage0
 admits it by your pin/signature and measures it into **PCR 14** (= its SHA-256).
@@ -73,9 +73,8 @@ fallback), or `ARGS='[…]'` (inline LoadOptions).
 `stage0 → test-payload` and verifies the payload actually chain-loaded (proving fetch → admit →
 PCR-measure → chain-load), printing a per-mode PASS/FAIL summary. It needs nested KVM (local only)
 and takes ~2 minutes. Everything is regenerated and signed reproducibly from the Makefile — no
-manual steps. The release key and every detached signature are produced by `stage0-sign` (this
-repo's host-side signer: `make sign-bin`, or `make sign-test` for its golden vector), so the test
-path dogfoods the same domain-separated signing a deployer would use.
+manual steps. The release key and every detached signature are produced by `lockboot-cli`, built
+from the lockboot/common commit stage0 pins, so the test path uses the same signing a deployer would.
 
 Under the test harness the payload runs with `--nosleep` in its LoadOptions (skipping its
 EC2-only ~60s serial-flush hold, which QEMU doesn't need) and powers the machine off at the end
@@ -145,7 +144,7 @@ On boot, in order:
 2. Fetches `_stage1` user-data from the metadata service, trying
    EC2 IMDSv2, GCP, Azure & Alibaba Cloud at their fixed IPs.
 3. Downloads the per-arch payload from `url` (hostnames resolved via `EFI_DNS4`).
-   All networking is raw `EFI_TCP4`, no `EFI_HTTP` or TLS; integrity comes from
+   Networking is raw `EFI_TCP4`, not `EFI_HTTP`, with TLS 1.3 for `https://`; integrity comes from
    the pin/signature, not the transport.
 4. **Admits** it: its SHA-256 must equal the pinned `sha256`, or a detached
    ed25519 signature (`<url>.sig`) must verify against the pinned `ed25519` key.

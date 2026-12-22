@@ -1,0 +1,13 @@
+[package]
+name = "nic"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "What stage0's UEFI NIC drivers share: SimpleNetworkProtocol production and the PciIo binding"
+
+# Standalone workspace like the drivers that use it by path (ena, gvnic). Not itself a driver.
+[workspace]
+
+[dependencies]
+uefi = { version = "0.35", features = ["alloc"] }
+uefi-raw = "0.11"

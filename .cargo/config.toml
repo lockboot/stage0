@@ -21,7 +21,7 @@
 # so --remap-path-prefix does not reach them. With no .pdb the image carries no debug record.
 
 [target.x86_64-unknown-linux-musl]
-# Fully static musl for the host-side signer (stage0-sign); rust-lld, no system cc.
+# Fully static musl for the host-side signer the tests use (lockboot-cli); rust-lld, no system cc.
 rustflags = ["-C", "linker=rust-lld", "-C", "target-feature=+crt-static", "-C", "link-arg=-static", "--remap-path-prefix=/src/.cargo=/cargo", "--remap-path-prefix=/tmp/.cargo=/cargo", "--remap-path-prefix=/src/.rustup/toolchains/1.91.1-x86_64-unknown-linux-gnu/lib/rustlib/src/rust=/rustc/ed61e7d7e242494fb7057f2657300d9e77bb4fcb"]
 
 [target.aarch64-unknown-linux-musl]

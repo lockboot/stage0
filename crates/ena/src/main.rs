@@ -25,8 +25,6 @@ extern crate alloc;
 
 mod binding;
 mod device;
-mod pci;
-mod snp;
 
 use uefi::prelude::*;
 

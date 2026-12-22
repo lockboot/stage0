@@ -27,7 +27,7 @@ use core::sync::atomic::{fence, AtomicBool, Ordering};
 use uefi::boot::{self, EventType, Tpl};
 use uefi::{Event, Status};
 
-use crate::pci::{PciAttrOp, PciIoProtocol, PciMapOp, PciWidth, PCI_ATTR_BUS_MASTER};
+use nic::pci::{PciAttrOp, PciIoProtocol, PciMapOp, PciWidth, PCI_ATTR_BUS_MASTER};
 
 /// Set at ExitBootServices: from then on `log!` is a no-op, so the teardown's shared paths
 /// (MMIO helpers, admin submit, reset) never touch a console the OS may already own.
@@ -1138,5 +1138,38 @@ unsafe fn wait_sts(pci: &PciIoProtocol, mask: u32, want: u32, timeout_ms: usize)
         }
         delay_ms(1);
         waited += 1;
+    }
+}
+
+/// The max packet size advertised to EDK2's IP stack (the ring buffers are larger, see BUF_SIZE).
+const ADVERTISED_MTU: u32 = 1500;
+
+impl nic::snp::Nic for Ena {
+    fn mac(&self) -> [u8; 6] {
+        Ena::mac(self)
+    }
+    fn mtu(&self) -> u32 {
+        ADVERTISED_MTU
+    }
+    unsafe fn init_rx(&mut self) {
+        Ena::init_rx(self);
+        log!("SNP initialized (rx posted, link up)");
+    }
+    unsafe fn receive(&mut self, out: *mut u8, cap: usize) -> Option<usize> {
+        Ena::receive(self, out, cap)
+    }
+    unsafe fn transmit(
+        &mut self,
+        data: *const u8,
+        len: usize,
+        caller: *const c_void,
+    ) -> Result<(), Status> {
+        Ena::transmit(self, data, len, caller)
+    }
+    unsafe fn poll_tx(&mut self) -> Option<*const c_void> {
+        Ena::poll_tx(self)
+    }
+    unsafe fn arm_exit_boot_services(this: *mut Self) {
+        arm_exit_boot_services(this);
     }
 }
