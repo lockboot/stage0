@@ -45,7 +45,7 @@ use core::sync::atomic::{fence, Ordering};
 use uefi::boot::{self, EventType, Tpl};
 use uefi::{Event, Status};
 
-use crate::pci::{PciAttrOp, PciIoProtocol, PciMapOp, PciWidth, PCI_ATTR_BUS_MASTER};
+use nic::pci::{PciAttrOp, PciIoProtocol, PciMapOp, PciWidth, PCI_ATTR_BUS_MASTER};
 
 /// PCI identity (gve.h:26,29: PCI_VENDOR_ID_GOOGLE / PCI_DEV_ID_GVNIC).
 pub const GVNIC_VENDOR_ID: u16 = 0x1ae0;
@@ -1001,4 +1001,34 @@ unsafe fn bring_up(
             skip_cont: false,
         },
     })
+}
+
+impl nic::snp::Nic for Gvnic {
+    fn mac(&self) -> [u8; 6] {
+        Gvnic::mac(self)
+    }
+    fn mtu(&self) -> u32 {
+        self.mtu
+    }
+    unsafe fn init_rx(&mut self) {
+        Gvnic::init_rx(self);
+        vlog!("SNP initialized (rx posted, link up)");
+    }
+    unsafe fn receive(&mut self, out: *mut u8, cap: usize) -> Option<usize> {
+        Gvnic::receive(self, out, cap)
+    }
+    unsafe fn transmit(
+        &mut self,
+        data: *const u8,
+        len: usize,
+        caller: *const c_void,
+    ) -> Result<(), Status> {
+        Gvnic::transmit(self, data, len, caller)
+    }
+    unsafe fn poll_tx(&mut self) -> Option<*const c_void> {
+        Gvnic::poll_tx(self)
+    }
+    unsafe fn arm_exit_boot_services(this: *mut Self) {
+        arm_exit_boot_services(this);
+    }
 }

@@ -428,7 +428,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lockboot-http"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "getrandom",
  "rustls",
@@ -439,7 +439,7 @@ dependencies = [
 [[package]]
 name = "lockboot-metadata"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "base64",
  "lockboot-sign",
@@ -450,11 +450,20 @@ dependencies = [
 [[package]]
 name = "lockboot-sign"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "base64",
  "ed25519-compact",
  "sha2",
+]
+
+[[package]]
+name = "lockboot-userdata"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "base64",
+ "lockboot-http",
 ]
 
 [[package]]
@@ -950,12 +959,12 @@ name = "stage0"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64",
  "getrandom",
  "hex",
  "lockboot-http",
  "lockboot-metadata",
  "lockboot-sign",
+ "lockboot-userdata",
  "serde_json",
  "sha2",
  "uefi",

@@ -21,14 +21,6 @@ use uefi::Status;
 
 use crate::tcp4::Conn;
 
-pub use lockboot_http::Method as HttpMethod;
-
-/// `true` for a 2xx status code.
-#[must_use]
-pub fn is_ok(status: u16) -> bool {
-    (200..300).contains(&status)
-}
-
 /// Wall-clock time from the UEFI runtime clock (`GetTime`), for certificate validity.
 #[derive(Debug)]
 struct UefiClock;
@@ -103,18 +95,18 @@ fn fail(e: &Error) -> Status {
     }
 }
 
-/// One request (no redirects): `(status, body)`, whatever the status. A `Host` header in
-/// `headers` overrides the URL-derived one. Used for the metadata services.
-pub fn fetch(
-    method: HttpMethod,
-    url: &str,
-    headers: &[(&str, &str)],
-) -> Result<(u16, Vec<u8>), Status> {
-    crate::sdbg!("stage0:   HTTP {method:?} {url}");
-    let resp = client()?
-        .request(&mut Tcp4Connector, method, url, headers)
-        .map_err(|e| fail(&e))?;
-    Ok((resp.status, resp.body))
+/// The user-data document from this cloud's metadata service (lockboot-userdata).
+pub fn user_data() -> Result<Vec<u8>, Status> {
+    match lockboot_userdata::fetch(&client()?, &mut Tcp4Connector) {
+        Ok((provider, data)) => {
+            crate::slog!("stage0: metadata: {} {} bytes", provider.name(), data.len());
+            Ok(data)
+        }
+        Err(said) => {
+            crate::slog!("stage0: {said}");
+            Err(Status::NOT_FOUND)
+        }
+    }
 }
 
 /// GET `url`, following redirects, and return a 2xx body. Every admitted fetch (payload,

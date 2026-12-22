@@ -27,7 +27,6 @@ mod embedded;
 mod http;
 #[cfg(target_arch = "x86_64")]
 mod lapic_tick;
-mod metadata;
 mod net;
 mod rng;
 mod secauth;
@@ -38,10 +37,7 @@ mod udp4;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use lockboot_metadata::{
-    resolve, substitute, Admit, Arch, Error, Fetch, Stage, StageConfig, UrlList,
-};
-use lockboot_sign::{verify, verify_digest, Domain};
+use lockboot_metadata::{admit, resolve, Arch, Error, Fetch, Stage, StageConfig};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uefi::boot;
@@ -116,12 +112,12 @@ fn run() -> Result<(), Status> {
         // is used in place of the cloud metadata service when present.
         let json = match embedded::metadata() {
             Some(j) => {
-                let h = hex::encode(sha256(&j));
-                crate::slog!("stage0: metadata: embedded {} bytes sha256:{h}", j.len());
+                crate::slog!("stage0: metadata: embedded {} bytes", j.len());
                 j
             }
-            None => metadata::fetch()?,
+            None => http::user_data()?,
         };
+        crate::slog!("stage0: metadata: sha256:{}", hex::encode(sha256(&json)));
         // Resolve `_stage1.<arch>`: admit a payload directly, or follow a chain of signed
         // manifests (each deep-merged into the doc and re-evaluated) until a payload is reached.
         // Returns the admitted binary, its digest, and the load options (signed args, else inline).
@@ -209,21 +205,6 @@ fn measure(tpm: &mut vaportpm_attest::Tpm, pcr: u8, data: &[u8]) -> Result<(), S
     })
 }
 
-/// Download the first URL that responds (fallback across mirrors).
-fn download_first(urls: &[String]) -> Result<Vec<u8>, Status> {
-    let mut last = Status::NOT_FOUND;
-    for url in urls {
-        match http::download(url) {
-            Ok(bytes) => return Ok(bytes),
-            Err(s) => {
-                crate::slog!("stage0: url unavailable: {url} ({s:?})");
-                last = s;
-            }
-        }
-    }
-    Err(last)
-}
-
 /// The resolver's network and log.
 struct Net;
 
@@ -237,10 +218,10 @@ impl Fetch for Net {
     }
 }
 
-/// Resolve `_stage1.<arch>` to a concrete payload (following signed manifests, see
-/// lockboot-metadata) and admit it. stage0 forwards no document (the UKI re-fetches its own
-/// metadata), so the merged one is dropped. Returns the admitted binary, its digest, and the load
-/// options (signed args, else inline `args` joined by spaces).
+/// Resolve `_stage1.<arch>` to a concrete payload (following signed manifests) and admit it, both in
+/// lockboot-metadata. stage0 forwards no document (the UKI re-fetches its own metadata), so the
+/// merged one is dropped. Returns the admitted binary, its digest, and the load options: the signed
+/// args verbatim, else inline `args` joined by spaces.
 fn resolve_payload(json: &[u8]) -> Admitted {
     // A malformed `_stage1` fails here whichever architecture's entry is wrong; the resolver reads
     // only its own.
@@ -250,119 +231,45 @@ fn resolve_payload(json: &[u8]) -> Admitted {
         return Err(Status::INVALID_PARAMETER);
     }
     let arch = Arch::current().ok_or(Status::UNSUPPORTED)?;
-    let r = resolve(json, Stage::Stage1, arch, &mut Net).map_err(|e| {
-        crate::slog!("stage0: _stage1: {e}");
-        match e {
-            Error::NoEntry => Status::UNSUPPORTED,
-            Error::Fetch(status) => status,
-            Error::Pin { .. } | Error::Signature(_) | Error::Cycle { .. } => {
-                Status::SECURITY_VIOLATION
-            }
-            _ => Status::INVALID_PARAMETER,
-        }
-    })?;
-    let (binary, digest, signed_args) = admit_payload(&r.payload.url.0, &r.admit)?;
-    let opts = signed_args.or_else(|| {
-        r.payload
-            .args
-            .as_deref()
-            .filter(|a| !a.is_empty())
-            .map(|a| a.join(" "))
-    });
-    Ok((binary, digest, opts))
-}
-
-/// Try each payload URL until one downloads and admits (content is pinned, so any mirror
-/// that yields verifying bytes is acceptable). Returns the bytes, their SHA-256 digest,
-/// and any verified signed load options.
-fn admit_payload(urls: &[String], mode: &Admit) -> Admitted {
-    let mut last = Status::NOT_FOUND;
-    for url in urls {
-        match admit_from(url, mode) {
-            Ok(result) => return Ok(result),
-            Err(s) => {
-                crate::slog!("stage0: payload url rejected: {url} ({s:?})");
-                last = s;
-            }
-        }
-    }
-    Err(last)
-}
-
-/// Download one payload candidate and run admission control (a gate — never measured).
-fn admit_from(url: &str, mode: &Admit) -> Admitted {
-    crate::sdbg!("stage0:   downloading payload from {url}");
-    let binary = http::download(url)?;
-    crate::slog!("stage0: payload: {} bytes from {url}", binary.len());
-    let digest = sha256(&binary);
-    let hash = hex::encode(digest);
-    let mut signed_args: Option<String> = None;
-    match mode {
-        Admit::Sha256(expected) => {
-            if !hash.eq_ignore_ascii_case(expected) {
-                crate::slog!("stage0: SHA256 mismatch! expected {expected}, got {hash}");
-                return Err(Status::SECURITY_VIOLATION);
-            }
-            crate::slog!("stage0: verified: sha256:{hash} (sha256 pin)");
-        }
-        Admit::Ed25519 {
-            pubkey,
-            sig_url,
-            args_url,
-            args_sig_url,
-        } => {
-            // Detached signature: the `sig_url` templates with `{sha256}` replaced by the
-            // payload digest (content-addressable), else `<url>.sig` (co-located per mirror).
-            let sig_urls = match sig_url {
-                Some(u) => substitute(u, &hash),
-                None => alloc::vec![alloc::format!("{url}.sig")],
-            };
-            let signature = download_first(&sig_urls)?;
-            verify_digest(pubkey, Domain::Stage1Uki, &digest, &signature).map_err(|m| {
-                crate::slog!("stage0: ed25519 verification failed: {m}");
-                Status::SECURITY_VIOLATION
+    let r = resolve(json, Stage::Stage1, arch, &mut Net).map_err(rejected)?;
+    let admitted = admit(&r, Stage::Stage1, &mut Net, |net, url| {
+        let binary = net.fetch(url)?;
+        crate::slog!("stage0: payload: {} bytes from {url}", binary.len());
+        let digest = sha256(&binary);
+        Ok((binary, digest))
+    })
+    .map_err(rejected)?;
+    let opts = match admitted.signed_args {
+        Some(args) => {
+            let args = core::str::from_utf8(&args).map_err(|_| {
+                crate::slog!("stage0: signed args are not valid UTF-8");
+                Status::INVALID_PARAMETER
             })?;
-            crate::slog!("stage0: verified: sha256:{hash} (ed25519 key:{pubkey})");
-            if let Some(au) = args_url {
-                signed_args = Some(fetch_signed_args(au, args_sig_url.as_ref(), pubkey, &hash)?);
-            }
+            Some(args.trim().into())
         }
-    }
-    Ok((binary, digest, signed_args))
+        None => r
+            .payload
+            .args
+            .filter(|a| !a.is_empty())
+            .map(|a| a.join(" ")),
+    };
+    Ok((admitted.payload, admitted.sha256, opts))
 }
 
-/// Fetch and verify signed load options (ed25519 mode). `args_url`/`args_sig_url` may
-/// contain `{sha256}` (replaced with the payload digest) and may each be a fallback list.
-/// The detached signature (from `args_sig_url`, else `<args_url>.sig`) must verify against
-/// the release `pubkey`; the verified bytes are returned verbatim (trimmed) as load options.
-fn fetch_signed_args(
-    args_url: &UrlList,
-    args_sig_url: Option<&UrlList>,
-    pubkey: &str,
-    payload_hash: &str,
-) -> Result<String, Status> {
-    let args_urls = substitute(args_url, payload_hash);
-    let sig_urls = match args_sig_url {
-        Some(u) => substitute(u, payload_hash),
-        None => args_urls
-            .iter()
-            .map(|u| alloc::format!("{u}.sig"))
-            .collect(),
-    };
-    let args = download_first(&args_urls)?;
-    let sig = download_first(&sig_urls)?;
-    verify(pubkey, Domain::Stage1Args, &args, &sig).map_err(|m| {
-        crate::slog!("stage0: signed args verification failed: {m}");
-        Status::SECURITY_VIOLATION
-    })?;
-    let opts = core::str::from_utf8(&args)
-        .map_err(|_| {
-            crate::slog!("stage0: signed args are not valid UTF-8");
-            Status::INVALID_PARAMETER
-        })?
-        .trim();
-    crate::slog!("stage0: args: {} bytes signed (ed25519)", opts.len());
-    Ok(opts.into())
+/// Log why `_stage1` was rejected, and map it to a status.
+fn rejected(e: Error<Status>) -> Status {
+    crate::slog!("stage0: _stage1: {e}");
+    match e {
+        Error::NoEntry => Status::UNSUPPORTED,
+        Error::Fetch(status) => status,
+        Error::Pin { .. }
+        | Error::Signature(_)
+        | Error::Cycle { .. }
+        | Error::PayloadPin { .. }
+        | Error::PayloadSignature(_)
+        | Error::ArgsSignature(_) => Status::SECURITY_VIOLATION,
+        _ => Status::INVALID_PARAMETER,
+    }
 }
 
 /// Set the loaded image's load options from the final `opts` string (UCS-2).

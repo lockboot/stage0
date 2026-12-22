@@ -24,6 +24,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 name = "gvnic"
 version = "0.3.0"
 dependencies = [
+ "nic",
  "uefi",
  "uefi-raw",
 ]
@@ -33,6 +34,14 @@ name = "log"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
+
+[[package]]
+name = "nic"
+version = "0.3.0"
+dependencies = [
+ "uefi",
+ "uefi-raw",
+]
 
 [[package]]
 name = "proc-macro2"

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `EFI_SIMPLE_NETWORK_PROTOCOL` production, backed by an [`Ena`] device.
+//! `EFI_SIMPLE_NETWORK_PROTOCOL` production, backed by any [`Nic`].
 //!
 //! The SNP interface is the first field of [`SnpDev`], so the firmware-visible
-//! `*const SimpleNetworkProtocol` is also a `*mut SnpDev` (the EDK2 "CR" idiom): each
-//! member fn recovers the device with `dev(this)`. State machine mirrors VirtioNetDxe:
+//! `*const SimpleNetworkProtocol` is also a `*mut SnpDev<N>` (the EDK2 "CR" idiom): each
+//! member fn recovers the device with `dev::<N>(this)`. State machine mirrors VirtioNetDxe:
 //! Stopped -> Started -> Initialized. Reset/StationAddress/Statistics/NvData are
-//! UNSUPPORTED (as VirtioNetDxe does); the rest drive the ENA TX/RX rings.
+//! UNSUPPORTED (as VirtioNetDxe does); the rest drive the device's TX/RX queues.
 
 use alloc::boxed::Box;
 use core::ffi::c_void;
@@ -19,51 +19,93 @@ use uefi_raw::protocol::network::snp::{
 };
 use uefi_raw::{Boolean, IpAddress, MacAddress};
 
-use crate::device::Ena;
+/// A probed network device, as SNP needs it. The methods are only called at the firmware's TPL for
+/// SNP members, one at a time.
+pub trait Nic {
+    fn mac(&self) -> [u8; 6];
+
+    /// The max packet size to advertise (payload, excluding the 14-byte media header): EDK2's IP4
+    /// never builds a larger frame.
+    fn mtu(&self) -> u32;
+
+    /// Start receiving (SNP `Initialize`).
+    ///
+    /// # Safety
+    /// The device's queues must be live: the device is probed and boot services are up.
+    unsafe fn init_rx(&mut self);
+
+    /// Copy one received frame into `out` (capacity `cap`); `None` if nothing is pending.
+    ///
+    /// # Safety
+    /// As [`Nic::init_rx`], and `out` must be writable for `cap` bytes.
+    unsafe fn receive(&mut self, out: *mut u8, cap: usize) -> Option<usize>;
+
+    /// Queue `len` bytes from `data`, copying them. `caller` is handed back by [`Nic::poll_tx`].
+    ///
+    /// # Safety
+    /// As [`Nic::init_rx`], and `data` must be readable for `len` bytes.
+    unsafe fn transmit(
+        &mut self,
+        data: *const u8,
+        len: usize,
+        caller: *const c_void,
+    ) -> Result<(), Status>;
+
+    /// Reap one completed transmit: its `caller`. A reaped completion is not reported again.
+    ///
+    /// # Safety
+    /// As [`Nic::init_rx`].
+    unsafe fn poll_tx(&mut self) -> Option<*const c_void>;
+
+    /// Called once the device is at its final address, where it stays for the life of boot
+    /// services: arm its ExitBootServices teardown.
+    ///
+    /// # Safety
+    /// `this` must point to a live device that is never moved or freed.
+    unsafe fn arm_exit_boot_services(this: *mut Self);
+}
 
 const SNP_GUID: Guid = guid!("a19832b9-ac25-11d3-9a2d-0090273fc14d");
 const SNP_REVISION: u64 = 0x0001_0000;
-/// MTU we advertise to EDK2's IP stack (the ring buffers are larger, see BUF_SIZE).
-const MAX_PACKET: u32 = 1500;
 
-/// SNP interface + its Mode + the owning ENA device. `snp` MUST stay first.
+/// SNP interface + its Mode + the device. `snp` MUST stay first.
 #[repr(C)]
-pub struct SnpDev {
+struct SnpDev<N> {
     snp: SimpleNetworkProtocol,
     mode: NetworkMode,
-    ena: Ena,
+    nic: N,
 }
 
 /// Recover the `SnpDev` from a member-fn `this` pointer (snp is at offset 0).
-unsafe fn dev<'a>(this: *const SimpleNetworkProtocol) -> &'a mut SnpDev {
-    &mut *(this as *mut SnpDev)
+unsafe fn dev<'a, N>(this: *const SimpleNetworkProtocol) -> &'a mut SnpDev<N> {
+    &mut *(this as *mut SnpDev<N>)
 }
 
-/// Build the SNP wrapper for `ena`, install it on `controller`, and leak it (the
+/// Build the SNP wrapper for `nic`, install it on `controller`, and leak it (the
 /// firmware owns it for the controller's life). EDK2's MNP/IP4/TCP4/UDP4 then bind.
-pub fn install(controller: Handle, ena: Ena) -> uefi::Result<()> {
-    let mode = build_mode(ena.mac());
+pub fn install<N: Nic>(controller: Handle, nic: N) -> uefi::Result<()> {
+    let mode = build_mode(nic.mac(), nic.mtu());
     let dev = Box::new(SnpDev {
         snp: SimpleNetworkProtocol {
             revision: SNP_REVISION,
-            start,
-            stop,
-            initialize,
+            start: start::<N>,
+            stop: stop::<N>,
+            initialize: initialize::<N>,
             reset,
-            shutdown,
+            shutdown: shutdown::<N>,
             receive_filters,
             station_address,
             statistics,
             multicast_ip_to_mac,
             non_volatile_data,
-            get_status,
-            transmit,
-            receive,
+            get_status: get_status::<N>,
+            transmit: transmit::<N>,
+            receive: receive::<N>,
             wait_for_packet: core::ptr::null_mut(),
             mode: core::ptr::null_mut(),
         },
         mode,
-        ena,
+        nic,
     });
     let p = Box::into_raw(dev);
     unsafe {
@@ -74,12 +116,12 @@ pub fn install(controller: Handle, ena: Ena) -> uefi::Result<()> {
             (&(*p).snp as *const SimpleNetworkProtocol).cast(),
         )?;
         // The device now has a fixed home: arm its ExitBootServices teardown.
-        crate::device::arm_exit_boot_services(&mut (*p).ena);
+        N::arm_exit_boot_services(&mut (*p).nic);
     }
     Ok(())
 }
 
-fn build_mode(mac: [u8; 6]) -> NetworkMode {
+fn build_mode(mac: [u8; 6], mtu: u32) -> NetworkMode {
     let mut cur = [0u8; 32];
     cur[..6].copy_from_slice(&mac);
     let mut bcast = [0u8; 32];
@@ -90,7 +132,7 @@ fn build_mode(mac: [u8; 6]) -> NetworkMode {
         state: NetworkState::STOPPED,
         hw_address_size: 6,
         media_header_size: 14,
-        max_packet_size: MAX_PACKET,
+        max_packet_size: mtu,
         nv_ram_size: 0,
         nv_ram_access_size: 0,
         receive_filter_mask: (ReceiveFlags::UNICAST
@@ -112,31 +154,30 @@ fn build_mode(mac: [u8; 6]) -> NetworkMode {
     }
 }
 
-unsafe extern "efiapi" fn start(this: *const SimpleNetworkProtocol) -> Status {
-    let d = dev(this);
+unsafe extern "efiapi" fn start<N>(this: *const SimpleNetworkProtocol) -> Status {
+    let d = dev::<N>(this);
     if d.mode.state == NetworkState::STOPPED {
         d.mode.state = NetworkState::STARTED;
     }
     Status::SUCCESS
 }
 
-unsafe extern "efiapi" fn stop(this: *const SimpleNetworkProtocol) -> Status {
-    dev(this).mode.state = NetworkState::STOPPED;
+unsafe extern "efiapi" fn stop<N>(this: *const SimpleNetworkProtocol) -> Status {
+    dev::<N>(this).mode.state = NetworkState::STOPPED;
     Status::SUCCESS
 }
 
-unsafe extern "efiapi" fn initialize(
+unsafe extern "efiapi" fn initialize<N: Nic>(
     this: *const SimpleNetworkProtocol,
     _extra_rx: usize,
     _extra_tx: usize,
 ) -> Status {
-    let d = dev(this);
+    let d = dev::<N>(this);
     if d.mode.state == NetworkState::STOPPED {
         return Status::NOT_STARTED;
     }
-    d.ena.init_rx();
+    d.nic.init_rx();
     d.mode.state = NetworkState::INITIALIZED;
-    uefi::println!("ena: SNP initialized (rx posted, link up)");
     Status::SUCCESS
 }
 
@@ -144,8 +185,8 @@ unsafe extern "efiapi" fn reset(_this: *const SimpleNetworkProtocol, _ext: Boole
     Status::SUCCESS
 }
 
-unsafe extern "efiapi" fn shutdown(this: *const SimpleNetworkProtocol) -> Status {
-    dev(this).mode.state = NetworkState::STARTED;
+unsafe extern "efiapi" fn shutdown<N>(this: *const SimpleNetworkProtocol) -> Status {
+    dev::<N>(this).mode.state = NetworkState::STARTED;
     Status::SUCCESS
 }
 
@@ -208,16 +249,23 @@ unsafe extern "efiapi" fn non_volatile_data(
     Status::UNSUPPORTED
 }
 
-unsafe extern "efiapi" fn get_status(
+unsafe extern "efiapi" fn get_status<N: Nic>(
     this: *const SimpleNetworkProtocol,
     interrupt_status: *mut InterruptStatus,
     tx_buf: *mut *mut c_void,
 ) -> Status {
-    let d = dev(this);
+    let d = dev::<N>(this);
     if d.mode.state != NetworkState::INITIALIZED {
         return Status::NOT_STARTED;
     }
-    let completed = d.ena.poll_tx();
+    // Reap a TX completion ONLY when the caller asked for it (TxBuf non-NULL): MNP polls
+    // GetStatus(.., NULL) for media status, and a completion reaped there is lost, so MNP
+    // never gets that transmit buffer back.
+    let completed = if tx_buf.is_null() {
+        None
+    } else {
+        d.nic.poll_tx()
+    };
     if !tx_buf.is_null() {
         *tx_buf = completed
             .map(|p| p as *mut c_void)
@@ -233,7 +281,7 @@ unsafe extern "efiapi" fn get_status(
     Status::SUCCESS
 }
 
-unsafe extern "efiapi" fn transmit(
+unsafe extern "efiapi" fn transmit<N: Nic>(
     this: *const SimpleNetworkProtocol,
     header_size: usize,
     buffer_size: usize,
@@ -242,7 +290,7 @@ unsafe extern "efiapi" fn transmit(
     dest: *const MacAddress,
     protocol: *const u16,
 ) -> Status {
-    let d = dev(this);
+    let d = dev::<N>(this);
     if d.mode.state != NetworkState::INITIALIZED {
         return Status::NOT_STARTED;
     }
@@ -257,7 +305,7 @@ unsafe extern "efiapi" fn transmit(
         // reference through the raw deref is UB-adjacent and a hard error now).
         core::ptr::copy_nonoverlapping(dest as *const u8, buf, 6);
         let src6 = if src.is_null() {
-            d.ena.mac()
+            d.nic.mac()
         } else {
             let mut m = [0u8; 6];
             core::ptr::copy_nonoverlapping(src as *const u8, m.as_mut_ptr(), 6);
@@ -268,13 +316,13 @@ unsafe extern "efiapi" fn transmit(
         buf.add(12).write_volatile((p >> 8) as u8);
         buf.add(13).write_volatile((p & 0xff) as u8);
     }
-    match d.ena.transmit(buf, buffer_size, buffer) {
+    match d.nic.transmit(buf, buffer_size, buffer) {
         Ok(()) => Status::SUCCESS,
         Err(e) => e,
     }
 }
 
-unsafe extern "efiapi" fn receive(
+unsafe extern "efiapi" fn receive<N: Nic>(
     this: *const SimpleNetworkProtocol,
     header_size: *mut usize,
     buffer_size: *mut usize,
@@ -283,12 +331,12 @@ unsafe extern "efiapi" fn receive(
     dest: *mut MacAddress,
     protocol: *mut u16,
 ) -> Status {
-    let d = dev(this);
+    let d = dev::<N>(this);
     if d.mode.state != NetworkState::INITIALIZED {
         return Status::NOT_STARTED;
     }
     let cap = *buffer_size;
-    match d.ena.receive(buffer as *mut u8, cap) {
+    match d.nic.receive(buffer as *mut u8, cap) {
         Some(n) => {
             *buffer_size = n;
             let b = buffer as *const u8;

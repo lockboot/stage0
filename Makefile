@@ -67,9 +67,9 @@ cli: docker-build-base
 		--git https://github.com/lockboot/common --rev $(COMMON_REV) lockboot-cli"
 
 # ---- CI gate: fmt + clippy across all crates (what the branch ruleset requires) ----
-# stage0 is not one cargo workspace: 4 independent no_std UEFI crates, not host-testable. The code
+# stage0 is not one cargo workspace: 5 independent no_std UEFI crates, not host-testable. The code
 # that is (formats, signatures, HTTP) is tested in lockboot/common.
-UEFI_CRATES := ena gvnic stage0 stage0-test-payload
+UEFI_CRATES := nic ena gvnic stage0 stage0-test-payload
 .PHONY: ci fmt-fix
 fmt-fix: docker-build-base ## Apply rustfmt across all crates (no --check)
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) bash -c '\

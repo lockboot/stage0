@@ -12,6 +12,8 @@ description = "Clean-room UEFI SimpleNetworkProtocol driver for the AWS Elastic 
 [workspace]
 
 [dependencies]
+# SimpleNetworkProtocol production and the PciIo binding, shared by the NIC drivers.
+nic = { path = "../nic" }
 uefi = { version = "0.35", features = ["alloc", "global_allocator", "panic_handler"] }
 uefi-raw = "0.11"
 

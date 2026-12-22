@@ -30,8 +30,6 @@ extern crate alloc;
 mod clock;
 mod binding;
 mod device;
-mod pci;
-mod snp;
 
 use uefi::boot;
 use uefi::prelude::*;

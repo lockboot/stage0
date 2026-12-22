@@ -13,7 +13,7 @@ use uefi_raw::protocol::driver::DriverBindingProtocol;
 use uefi_raw::Handle as RawHandle;
 
 use crate::device::{ENA_DEVICE_IDS, ENA_VENDOR_ID};
-use crate::pci::PciIo;
+use nic::pci::PciIo;
 
 /// Build and install the DriverBinding on our own image handle. The instance must
 /// outlive this function (the firmware keeps the pointer), so it is leaked.
@@ -117,7 +117,7 @@ unsafe extern "efiapi" fn start(
     );
     // Keep PciIo open for the device's lifetime (probe stored the raw pointer in `ena`).
     core::mem::forget(pci);
-    match crate::snp::install(controller, ena) {
+    match nic::snp::install(controller, ena) {
         Ok(()) => {
             uefi::println!("ena: SNP installed on controller; networking should come up");
             Status::SUCCESS

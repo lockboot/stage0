@@ -13,7 +13,7 @@ use uefi_raw::protocol::driver::DriverBindingProtocol;
 use uefi_raw::Handle as RawHandle;
 
 use crate::device::{GVNIC_DEVICE_ID, GVNIC_VENDOR_ID};
-use crate::pci::PciIo;
+use nic::pci::PciIo;
 
 /// Build and install the DriverBinding on our own image handle. The instance must
 /// outlive this function (the firmware keeps the pointer), so it is leaked.
@@ -103,7 +103,7 @@ unsafe extern "efiapi" fn start(
     };
     // Keep PciIo open for the device's lifetime (probe stored the raw pointer in `nic`).
     core::mem::forget(pci);
-    match crate::snp::install(controller, nic) {
+    match nic::snp::install(controller, nic) {
         Ok(()) => {
             vlog!("SNP installed on controller; networking should come up");
             Status::SUCCESS
